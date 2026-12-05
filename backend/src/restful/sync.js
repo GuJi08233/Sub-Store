@@ -281,6 +281,7 @@ async function produceArtifact({
     produceType,
     produceOpts = {},
     subscription,
+    collection: sourceCollection,
     file: sourceFile,
     awaitCustomCache,
     $options,
@@ -541,9 +542,11 @@ async function produceArtifact({
     } else if (['collection', 'col'].includes(type)) {
         const allSubs = $.read(SUBS_KEY);
         const allCols = $.read(COLLECTIONS_KEY);
-        const collection = findByName(allCols, name);
+        const collection = name
+            ? findByName(allCols, name)
+            : sourceCollection;
         if (!collection) throw new Error(`找不到组合订阅 ${name}`);
-        const subnames = [...collection.subscriptions];
+        const subnames = [...(collection.subscriptions || [])];
         let subscriptionTags = collection.subscriptionTags;
         if (Array.isArray(subscriptionTags) && subscriptionTags.length > 0) {
             allSubs.forEach((sub) => {

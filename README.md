@@ -5,6 +5,47 @@
 
 > Advanced Subscription Manager for QX, Loon, Surge, Stash, Egern and Shadowrocket
 
+## 单域名多用户一体版部署（Docker + 账号登录 + 统一订阅）
+
+本分支已改造为**前后端合一、单域名直接登录使用**的多用户版本：
+
+- **无需手动配置 `?api=随机路径`**：打开域名自动跳转初始化/登录，登录后自动绑定当前账号专属后端。
+- **单管理员 + 多用户完全隔离**：
+  - 首次访问 `/auth/setup` 创建唯一管理员账号（如果数据目录已有旧版 `sub-store.json`，会自动迁移给首个管理员）。
+  - 管理员可在 `/auth/admin` 创建、禁用、改密、重置密钥或删除普通用户。
+  - 每个用户的订阅、组合、文件、设置、分享令牌及缓存完全隔离存储于 `users/<userId>/`。
+- **随时创建统一订阅链接（`/auth/account`）**：
+  - 支持生成 `/s/<令牌>`（以及 `/s/<令牌>/<目标平台>`）统一订阅链接，可一键聚合名下所有订阅，或绑定单个订阅 / 组合 / 文件，支持自定义格式、过期时间与停用。
+  - 也保留每个用户独立的 `/u/<subKey>/download/...` 订阅拉取路径（管理接口 `/u/<subKey>/api/*` 仍强制要求登录态）。
+- **GitHub Actions 自动构建镜像**：推送到 `master` 或 `v*` 标签会自动测试并构建多架构镜像推送至 `ghcr.io/<你的仓库>:latest`。
+
+### Docker Compose 快速部署
+
+```bash
+docker compose up -d
+```
+
+或使用标准 `docker-compose.yml`（仓库根目录已提供）：
+
+```yaml
+services:
+  sub-store:
+    image: ghcr.io/guji08233/sub-store:latest
+    container_name: sub-store
+    restart: always
+    ports:
+      - "3001:3001"
+    volumes:
+      - ./data:/opt/app/data
+    environment:
+      - TZ=Asia/Shanghai
+      - SUB_STORE_AUTH_ENABLED=true
+```
+
+部署后建议配置反向代理（Nginx / Caddy）开启 HTTPS 绑定单一域名访问；反代时请透传 `Host` 与 `X-Forwarded-Proto` 请求头。
+
+---
+
 [![Build](https://github.com/sub-store-org/Sub-Store/actions/workflows/main.yml/badge.svg)](https://github.com/sub-store-org/Sub-Store/actions/workflows/main.yml) ![GitHub](https://img.shields.io/github/license/sub-store-org/Sub-Store) ![GitHub issues](https://img.shields.io/github/issues/sub-store-org/Sub-Store) ![GitHub closed pull requests](https://img.shields.io/github/issues-pr-closed-raw/Peng-Ym/Sub-Store) ![Size](https://img.shields.io/github/languages/code-size/sub-store-org/Sub-Store)
 <br>
 <a href="https://trendshift.io/repositories/4572" target="_blank"><img src="https://trendshift.io/api/badge/repositories/4572" alt="sub-store-org%2FSub-Store | Trendshift" height="20"/></a>

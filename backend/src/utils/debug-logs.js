@@ -1,4 +1,5 @@
 import { DEFAULT_LOGS_MAX_COUNT, LOGS_KEY, SETTINGS_KEY } from '@/constants';
+import { getCurrentUserContext } from '@/utils/user-store';
 
 const DEFAULT_LOG_LIMIT = 200;
 const MAX_LOGS_MAX_COUNT = 10000;
@@ -124,6 +125,11 @@ export function appendLogEntry($, level, args) {
 }
 
 export function clearLogSettingsCache() {
+    const ctx = getCurrentUserContext();
+    if (ctx) {
+        ctx.logsMaxCountCache = null;
+        return;
+    }
     cachedLogsMaxCount = null;
     cachedLogsMaxCountExpiresAt = 0;
 }
@@ -207,6 +213,23 @@ function normalizePositiveInteger(value, fallback, max) {
 
 function getCachedLogsMaxCount($) {
     const now = Date.now();
+    const ctx = getCurrentUserContext();
+    if (ctx) {
+        if (
+            ctx.logsMaxCountCache &&
+            now < ctx.logsMaxCountCache.expiresAt
+        ) {
+            return ctx.logsMaxCountCache.value;
+        }
+        const settings = $.read(SETTINGS_KEY) || {};
+        const value = normalizeLogsMaxCount(settings.logsMaxCount);
+        ctx.logsMaxCountCache = {
+            value,
+            expiresAt: now + LOGS_MAX_COUNT_CACHE_TTL_MS,
+        };
+        return value;
+    }
+
     if (cachedLogsMaxCount !== null && now < cachedLogsMaxCountExpiresAt) {
         return cachedLogsMaxCount;
     }

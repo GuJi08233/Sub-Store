@@ -4,6 +4,7 @@ import {
     DEFAULT_CACHE_TTL,
     SETTINGS_KEY,
 } from '@/constants';
+import { getCurrentUserContext } from '@/utils/user-store';
 
 class ResourceCache {
     constructor() {
@@ -24,16 +25,33 @@ class ResourceCache {
         this._cleanup();
     }
 
+    _getCacheMap() {
+        const ctx = getCurrentUserContext();
+        if (!ctx) {
+            return this.resourceCache;
+        }
+        if (!ctx.caches[RESOURCE_CACHE_KEY]) {
+            try {
+                const raw = $.read(RESOURCE_CACHE_KEY);
+                ctx.caches[RESOURCE_CACHE_KEY] = raw ? JSON.parse(raw) : {};
+            } catch {
+                ctx.caches[RESOURCE_CACHE_KEY] = {};
+            }
+        }
+        return ctx.caches[RESOURCE_CACHE_KEY];
+    }
+
     _cleanup(prefix, ttl) {
+        const cacheMap = this._getCacheMap();
         const resolvedTTL = normalizeTTL(ttl) ?? 0;
         let clear = false;
         const now = Date.now();
-        Object.entries(this.resourceCache).forEach((entry) => {
+        Object.entries(cacheMap).forEach((entry) => {
             const [id, cached] = entry;
             const shouldDelete =
                 !cached.time || cached.time < now + resolvedTTL;
             if (shouldDelete && (prefix ? id.startsWith(prefix) : true)) {
-                delete this.resourceCache[id];
+                delete cacheMap[id];
                 clear = true;
             }
         });
@@ -41,30 +59,37 @@ class ResourceCache {
     }
 
     revokeAll() {
-        this.resourceCache = {};
+        const ctx = getCurrentUserContext();
+        if (ctx) {
+            ctx.caches[RESOURCE_CACHE_KEY] = {};
+        } else {
+            this.resourceCache = {};
+        }
         this._persist();
     }
 
     _persist() {
-        $.write(JSON.stringify(this.resourceCache), RESOURCE_CACHE_KEY);
+        $.write(JSON.stringify(this._getCacheMap()), RESOURCE_CACHE_KEY);
     }
 
     gettime(id) {
-        const time = this.resourceCache[id] && this.resourceCache[id].time;
+        const cacheMap = this._getCacheMap();
+        const time = cacheMap[id] && cacheMap[id].time;
         if (time && new Date().getTime() <= time) {
-            return this.resourceCache[id].time;
+            return cacheMap[id].time;
         }
         return null;
     }
 
     get(id, ttl, remove) {
+        const cacheMap = this._getCacheMap();
         const resolvedTTL = normalizeTTL(ttl) ?? 0;
-        const cached = this.resourceCache[id];
+        const cached = cacheMap[id];
         const time = cached && cached.time;
         if (time) {
             if (Date.now() + resolvedTTL <= time) return cached.data;
             if (remove) {
-                delete this.resourceCache[id];
+                delete cacheMap[id];
                 this._persist();
             }
         }
@@ -72,8 +97,9 @@ class ResourceCache {
     }
 
     set(id, value, ttl) {
+        const cacheMap = this._getCacheMap();
         const resolvedTTL = normalizeTTL(ttl) ?? getTTL();
-        this.resourceCache[id] = {
+        cacheMap[id] = {
             time: Date.now() + resolvedTTL,
             data: value,
         };

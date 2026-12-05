@@ -1,0 +1,10 @@
+.git
+.github
+backend/node_modules
+backend/dist
+backend/sub-store.min.js
+assets
+*.png
+*.log
+data
+sub-store-data

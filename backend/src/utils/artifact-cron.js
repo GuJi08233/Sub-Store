@@ -1,6 +1,7 @@
 import $ from '@/core/app';
 import { ARTIFACTS_KEY } from '@/constants';
 import { RequestInvalidError } from '@/restful/errors';
+import { getCurrentUserContext, runWithUserContext } from '@/utils/user-store';
 
 const artifactCronJobs = new Map();
 const runningArtifactCronNames = new Set();
@@ -63,20 +64,44 @@ function normalizeArtifactCron(artifact) {
     return artifact;
 }
 
-function stopArtifactCronJobs() {
-    artifactCronJobs.forEach((job) => job.stop());
-    artifactCronJobs.clear();
+function getCurrentScopeId() {
+    return getCurrentUserContext()?.userId || '__default__';
 }
 
-async function runArtifactCron(name, logName, cron) {
-    if (runningArtifactCronNames.has(name)) {
+function getScopedJobKey(scopeId, name) {
+    return `${scopeId}:${name}`;
+}
+
+function stopArtifactCronJobs(scopeId) {
+    if (!scopeId) {
+        artifactCronJobs.forEach((job) => job.stop());
+        artifactCronJobs.clear();
+        return;
+    }
+    const prefix = `${scopeId}:`;
+    for (const [key, job] of artifactCronJobs.entries()) {
+        if (key.startsWith(prefix)) {
+            job.stop();
+            artifactCronJobs.delete(key);
+        }
+    }
+}
+
+function stopUserArtifactCronJobs(userId) {
+    if (!userId) return;
+    stopArtifactCronJobs(userId);
+}
+
+async function runArtifactCron(name, logName, cron, scopeId = getCurrentScopeId()) {
+    const jobKey = getScopedJobKey(scopeId, name);
+    if (runningArtifactCronNames.has(jobKey)) {
         $.info(
             `[ARTIFACT CRON] ${logName} ${cron} skipped: previous run is still running`,
         );
         return;
     }
 
-    runningArtifactCronNames.add(name);
+    runningArtifactCronNames.add(jobKey);
     try {
         $.info(`[ARTIFACT CRON] ${logName} ${cron} started`);
         await syncArtifactByName(name);
@@ -86,26 +111,33 @@ async function runArtifactCron(name, logName, cron) {
             `[ARTIFACT CRON] ${logName} ${cron} error: ${e.message ?? e}`,
         );
     } finally {
-        runningArtifactCronNames.delete(name);
+        runningArtifactCronNames.delete(jobKey);
     }
 }
 
-function scheduleArtifactCron(artifact) {
+function scheduleArtifactCron(artifact, scopeId = getCurrentScopeId(), userId = null) {
     const cron = getArtifactCron(artifact);
     const name = artifact.name;
     const logName = formatArtifactLogName(artifact);
     const { CronJob } = eval(`require("cron")`);
+    const jobKey = getScopedJobKey(scopeId, name);
 
     try {
         const job = new CronJob(
             cron,
             async function () {
-                await runArtifactCron(name, logName, cron);
+                if (userId) {
+                    await runWithUserContext(userId, () =>
+                        runArtifactCron(name, logName, cron, scopeId),
+                    );
+                } else {
+                    await runArtifactCron(name, logName, cron, scopeId);
+                }
             },
             null,
             true,
         );
-        artifactCronJobs.set(name, job);
+        artifactCronJobs.set(jobKey, job);
         $.info(`[ARTIFACT CRON] ${logName} ${cron} scheduled`);
     } catch (e) {
         $.error(
@@ -119,14 +151,17 @@ function scheduleArtifactCron(artifact) {
 function refreshArtifactCronJobs() {
     if (!$.env.isNode || !syncArtifactByName) return;
 
-    stopArtifactCronJobs();
+    const ctx = getCurrentUserContext();
+    const userId = ctx?.userId || null;
+    const scopeId = userId || '__default__';
+    stopArtifactCronJobs(scopeId);
 
     const storedArtifacts = $.read(ARTIFACTS_KEY);
     const artifacts = Array.isArray(storedArtifacts) ? storedArtifacts : [];
     artifacts
         .filter((artifact) => artifact.sync && artifact.source)
         .filter(hasArtifactCron)
-        .forEach(scheduleArtifactCron);
+        .forEach((artifact) => scheduleArtifactCron(artifact, scopeId, userId));
 }
 
 function startArtifactCronJobs(handler) {
@@ -147,5 +182,6 @@ export {
     shouldSyncArtifactInGlobalCron,
     startArtifactCronJobs,
     stopArtifactCronJobs,
+    stopUserArtifactCronJobs,
     validateArtifactCron,
 };

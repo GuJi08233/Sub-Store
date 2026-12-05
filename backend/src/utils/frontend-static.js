@@ -1,3 +1,6 @@
+import getFs from '@/runtime/fs';
+import getPath from '@/runtime/path';
+
 const GZIP_SUFFIX = '.gz';
 const HASHED_ASSET = /-[0-9a-f]{8}\.[^/\\]+$/i;
 
@@ -5,9 +8,35 @@ export function isHashedFrontendAsset(filePath) {
     return HASHED_ASSET.test(filePath);
 }
 
-export function createFrontendStaticMiddleware(root, fallbackPath) {
+function readIndexHtml(root, fallbackPath = '/index.html') {
+    const fs = getFs();
+    const path = getPath();
+    if (!fs || !path) return null;
+
+    const cleanRel = String(fallbackPath || '/index.html').replace(/^\/+/, '');
+    const htmlPath = path.join(root, cleanRel);
+    if (fs.existsSync(htmlPath)) {
+        return fs.readFileSync(htmlPath, 'utf-8');
+    }
+
+    const gzPath = `${htmlPath}${GZIP_SUFFIX}`;
+    if (fs.existsSync(gzPath)) {
+        const zlib = eval(`require("zlib")`);
+        return zlib.gunzipSync(fs.readFileSync(gzPath)).toString('utf-8');
+    }
+
+    return null;
+}
+
+export function createFrontendStaticMiddleware(
+    root,
+    fallbackPath,
+    options = {},
+) {
     const express = eval(`require("express")`);
     const mime = eval(`require("mime-types")`);
+    const { onBeforeIndexFallback, transformIndexHtml } = options;
+
     const staticFiles = express.static(root, {
         setHeaders(res, filePath) {
             const isGzip = filePath.endsWith(GZIP_SUFFIX);
@@ -29,6 +58,14 @@ export function createFrontendStaticMiddleware(root, fallbackPath) {
     });
 
     function serveFile(req, res, next) {
+        if (
+            transformIndexHtml &&
+            (req.path === '/' || req.path === '/index.html')
+        ) {
+            next();
+            return;
+        }
+
         if (req.acceptsEncodings(['gzip', 'identity']) !== 'gzip') {
             staticFiles(req, res, next);
             return;
@@ -53,6 +90,31 @@ export function createFrontendStaticMiddleware(root, fallbackPath) {
                 next(error);
                 return;
             }
+
+            if (onBeforeIndexFallback && onBeforeIndexFallback(req, res)) {
+                return;
+            }
+
+            if (transformIndexHtml) {
+                if (req.method !== 'GET' && req.method !== 'HEAD') {
+                    res.status(404).end();
+                    return;
+                }
+                const html = readIndexHtml(root, fallbackPath);
+                if (html == null) {
+                    res.status(404).end();
+                    return;
+                }
+                const transformed = transformIndexHtml(html, req);
+                res.setHeader('Content-Type', 'text/html; charset=utf-8');
+                res.setHeader(
+                    'Cache-Control',
+                    'no-store, no-cache, must-revalidate',
+                );
+                res.status(200).send(req.method === 'HEAD' ? '' : transformed);
+                return;
+            }
+
             req.url = fallbackPath;
             serveFile(req, res, (fallbackError) => {
                 req.url = originalUrl;

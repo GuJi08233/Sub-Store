@@ -7,6 +7,7 @@ import {
     NODE_CORS_ALLOWED_ORIGINS_ENV,
     resolveRuntimeCorsPolicy,
 } from '@/utils/cors';
+import { isAuthEnabled } from '@/utils/auth';
 
 export default function express({ substore: $, port, host }) {
     const { isNode } = ENV();
@@ -20,11 +21,13 @@ export default function express({ substore: $, port, host }) {
             : `[CORS] allowed origins: ${describeCorsPolicy(corsPolicy)}`,
     );
 
+    const authEnabled = isNode && isAuthEnabled();
     const DEFAULT_HEADERS = {
         'Content-Type': 'text/plain;charset=UTF-8',
         'Access-Control-Allow-Methods': 'POST,GET,OPTIONS,PATCH,PUT,DELETE',
-        'Access-Control-Allow-Headers':
-            'Origin, X-Requested-With, Content-Type, Accept',
+        'Access-Control-Allow-Headers': authEnabled
+            ? 'Origin, X-Requested-With, Content-Type, Accept, Authorization'
+            : 'Origin, X-Requested-With, Content-Type, Accept',
         'X-Powered-By': isNode
             ? eval('process.env.SUB_STORE_X_POWERED_BY') || 'Sub-Store'
             : 'Sub-Store',
@@ -74,7 +77,29 @@ export default function express({ substore: $, port, host }) {
             next();
         });
         app.use((req, res, next) => {
-            const result = applyCors(req.headers?.origin, req.method);
+            const origin = req.headers?.origin;
+            const sameOriginInAuth =
+                authEnabled && isSameRequestOrigin(origin, req);
+            const result = sameOriginInAuth
+                ? {
+                      allowed: true,
+                      preflight: req.method?.toUpperCase() === 'OPTIONS',
+                      headers: {
+                          'Access-Control-Allow-Origin': origin,
+                          Vary: 'Origin',
+                          'Access-Control-Allow-Credentials': 'true',
+                      },
+                  }
+                : applyCors(origin, req.method);
+            if (
+                authEnabled &&
+                !sameOriginInAuth &&
+                result.allowed &&
+                origin &&
+                !corsPolicy.wildcard
+            ) {
+                result.headers['Access-Control-Allow-Credentials'] = 'true';
+            }
             res.set({
                 ...DEFAULT_HEADERS,
                 ...result.headers,
@@ -309,6 +334,24 @@ export default function express({ substore: $, port, host }) {
                 return this;
             }
         })();
+    }
+
+    function stripWrappingQuotes(value) {
+        return `${value ?? ''}`.replace(/^["']|["']$/g, '');
+    }
+
+    function isSameRequestOrigin(origin, req) {
+        if (!origin) return false;
+        try {
+            const parsed = new URL(stripWrappingQuotes(origin.trim()));
+            const rawHost =
+                req.headers?.['x-forwarded-host'] || req.headers?.host || '';
+            const requestHost = `${rawHost}`.split(',')[0].trim().toLowerCase();
+            if (!requestHost) return false;
+            return parsed.host.toLowerCase() === requestHost;
+        } catch {
+            return false;
+        }
     }
 
     function applyCors(origin, method) {

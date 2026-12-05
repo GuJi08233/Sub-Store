@@ -31,8 +31,19 @@ import registerNodeInfoRoutes from './node-info';
 import registerParserRoutes from './parser';
 import registerLogRoutes from './logs';
 import registerAgeRoutes from './age';
+import registerAuthRoutes from './auth';
 import { consumeShareToken } from './token';
 import { AGE_PUBLIC_KEY } from '@/utils/age';
+import {
+    findShareTokenOwner,
+    findUserBySubKey,
+    isAuthEnabled,
+    isInitialized,
+    listUsers,
+    verifySessionCookie,
+} from '@/utils/auth';
+import { injectFrontendAuthBootstrap } from '@/utils/auth-ui';
+import { runWithUserContext } from '@/utils/user-store';
 import getFs from '@/runtime/fs';
 import getPath from '@/runtime/path';
 
@@ -48,9 +59,19 @@ export function matchesBackendPath(path, backendPath, merge) {
     );
 }
 
+export function stripUserSubKeyPrefix(url, rawSubKey) {
+    const prefix = `/u/${rawSubKey}`;
+    const next = url.startsWith(prefix) ? url.slice(prefix.length) : url;
+    if (!next || next.startsWith('?')) {
+        return `/${next}`;
+    }
+    return next;
+}
+
 export default function serve() {
     let port;
     let host;
+    const authEnabled = $.env.isNode && isAuthEnabled();
     if ($.env.isNode) {
         port = eval('process.env.SUB_STORE_BACKEND_API_PORT') || 3000;
         host = eval('process.env.SUB_STORE_BACKEND_API_HOST') || '::';
@@ -61,6 +82,213 @@ export default function serve() {
         const be_prefix = eval('process.env.SUB_STORE_BACKEND_PREFIX');
         const fe_be_path = eval('process.env.SUB_STORE_FRONTEND_BACKEND_PATH');
         const fe_path = eval('process.env.SUB_STORE_FRONTEND_PATH');
+        if (authEnabled) {
+            $.info('[AUTH] Multi-user authentication mode is [ON].');
+            registerAuthRoutes($app);
+            const authFrontend = fe_path
+                ? createFrontendStaticMiddleware(fe_path, '/index.html', {
+                      onBeforeIndexFallback(req, res) {
+                          if (!isInitialized()) {
+                              res.redirect('/auth/setup');
+                              return true;
+                          }
+                          const sessionUser = verifySessionCookie(
+                              req.headers?.cookie,
+                          );
+                          if (!sessionUser) {
+                              const redirect = encodeURIComponent(
+                                  req.originalUrl || '/',
+                              );
+                              res.redirect(`/auth/login?redirect=${redirect}`);
+                              return true;
+                          }
+                          req._subStoreSessionUser = sessionUser;
+                          return false;
+                      },
+                      transformIndexHtml(html, req) {
+                          return injectFrontendAuthBootstrap(
+                              html,
+                              req._subStoreSessionUser,
+                          );
+                      },
+                  })
+                : null;
+
+            $app.use((req, res, next) => {
+                if (req._subStoreUnifiedBypass) {
+                    next();
+                    return;
+                }
+                if (req.path.startsWith('/auth/')) {
+                    res.status(404).end();
+                    return;
+                }
+
+                const userPrefixMatch = req.path.match(/^\/u\/([^/]+)(\/.*)?$/);
+                if (userPrefixMatch) {
+                    let subKey;
+                    try {
+                        subKey = decodeURIComponent(userPrefixMatch[1]);
+                    } catch {
+                        res.status(404).end();
+                        return;
+                    }
+                    const owner = findUserBySubKey(subKey);
+                    if (!owner) {
+                        res.status(404).end();
+                        return;
+                    }
+
+                    const strippedPath = userPrefixMatch[2] || '/';
+                    const strippedUrl = stripUserSubKeyPrefix(
+                        req.url,
+                        userPrefixMatch[1],
+                    );
+                    const isGet = req.method?.toUpperCase() === 'GET';
+                    const isFileDownload =
+                        isGet && /^\/api\/file\/[^/]+$/.test(strippedPath);
+                    const isSubDownload =
+                        isGet && strippedPath.startsWith('/download/');
+
+                    if (isSubDownload || isFileDownload) {
+                        const sessionUser = verifySessionCookie(
+                            req.headers?.cookie,
+                        );
+                        const isOwnerSession =
+                            sessionUser && sessionUser.id === owner.id;
+                        if (
+                            isFileDownload &&
+                            !isOwnerSession &&
+                            (req.query?.fakeFile ||
+                                req.query?.url ||
+                                req.query?.content ||
+                                req.query?.subInfoUrl ||
+                                req.query?.mergeSources)
+                        ) {
+                            res.status(401).json({
+                                status: 'failed',
+                                error: {
+                                    code: 'UNAUTHORIZED',
+                                    message: '请先登录',
+                                },
+                            });
+                            return;
+                        }
+                        req.url = strippedUrl;
+                        runWithUserContext(owner.id, () => next());
+                        return;
+                    }
+
+                    if (strippedPath.startsWith('/api/')) {
+                        const sessionUser = verifySessionCookie(
+                            req.headers?.cookie,
+                        );
+                        if (!sessionUser || sessionUser.id !== owner.id) {
+                            res.status(401).json({
+                                status: 'failed',
+                                error: {
+                                    code: 'UNAUTHORIZED',
+                                    message: '请先登录或切换至对应账号',
+                                },
+                            });
+                            return;
+                        }
+                        req.url = strippedUrl;
+                        req.query.share = 'true';
+                        runWithUserContext(owner.id, () => next());
+                        return;
+                    }
+
+                    res.status(404).end();
+                    return;
+                }
+
+                if (req.path.startsWith('/share/')) {
+                    if (req.method.toLowerCase() !== 'get') {
+                        res.status(405).send('Method not allowed');
+                        return;
+                    }
+                    const pathname =
+                        decodeURIComponent(
+                            req._parsedUrl?.pathname || req.path,
+                        ) || '/';
+                    const shareMatch = pathname.match(
+                        /^\/share\/([^/]+)\/([^/]+)/,
+                    );
+                    const ownerInfo = findShareTokenOwner({
+                        token: req.query?.token,
+                        pathname,
+                        type: shareMatch?.[1],
+                        name: shareMatch?.[2],
+                    });
+                    if (!ownerInfo) {
+                        res.status(404).end();
+                        return;
+                    }
+                    runWithUserContext(ownerInfo.userId, () => {
+                        const token = consumeShareToken({
+                            token: req.query?.token,
+                            pathname,
+                        });
+                        if (!token) {
+                            res.status(404).end();
+                            return;
+                        }
+                        req.subStoreShareToken = token;
+                        if (token[AGE_PUBLIC_KEY]) {
+                            req.headers['x-sub-store-share-age-public-key'] =
+                                token[AGE_PUBLIC_KEY];
+                        }
+                        next();
+                    });
+                    return;
+                }
+
+                if (matchesBackendPath(req.path, '/', false)) {
+                    const sessionUser = verifySessionCookie(
+                        req.headers?.cookie,
+                    );
+                    if (!sessionUser) {
+                        res.status(401).json({
+                            status: 'failed',
+                            error: {
+                                code: 'UNAUTHORIZED',
+                                message: '请先登录',
+                            },
+                        });
+                        return;
+                    }
+                    if (req.path.startsWith('/api/')) {
+                        req.query.share = 'true';
+                    }
+                    runWithUserContext(sessionUser.id, () => next());
+                    return;
+                }
+
+                if (authFrontend) {
+                    authFrontend(req, res, next);
+                    return;
+                }
+
+                if (req.path === '/') {
+                    if (!isInitialized()) {
+                        res.redirect('/auth/setup');
+                        return;
+                    }
+                    const sessionUser = verifySessionCookie(
+                        req.headers?.cookie,
+                    );
+                    if (!sessionUser) {
+                        res.redirect('/auth/login');
+                        return;
+                    }
+                    runWithUserContext(sessionUser.id, () => next());
+                    return;
+                }
+
+                res.status(404).end();
+            });
+        } else {
         const mergedFrontend =
             be_merge && fe_path
                 ? createFrontendStaticMiddleware(fe_path, '/index.html')
@@ -130,6 +358,7 @@ export default function serve() {
                 return;
             });
         }
+        }
     }
     // register routes
     registerCollectionRoutes($app);
@@ -153,7 +382,28 @@ export default function serve() {
     $app.start();
 
     if ($.env.isNode) {
-        startArtifactCronJobs(syncArtifactItem);
+        if (authEnabled) {
+            listUsers()
+                .filter((u) => !u.disabled)
+                .forEach((u) => {
+                    runWithUserContext(u.id, () =>
+                        startArtifactCronJobs(syncArtifactItem),
+                    );
+                });
+        } else {
+            startArtifactCronJobs(syncArtifactItem);
+        }
+
+        const runForActiveUsers = async (task) => {
+            if (!authEnabled) {
+                await task();
+                return;
+            }
+            const users = listUsers().filter((u) => !u.disabled);
+            for (const user of users) {
+                await runWithUserContext(user.id, () => task(user));
+            }
+        };
 
         // Deprecated: SUB_STORE_BACKEND_CRON, SUB_STORE_CRON
         const backend_sync_cron = eval(
@@ -168,7 +418,9 @@ export default function serve() {
                 async function () {
                     try {
                         $.info(`[SYNC CRON] ${backend_sync_cron} started`);
-                        await syncArtifacts({ skipCronArtifacts: true });
+                        await runForActiveUsers(() =>
+                            syncArtifacts({ skipCronArtifacts: true }),
+                        );
                         $.info(`[SYNC CRON] ${backend_sync_cron} finished`);
                     } catch (e) {
                         $.error(
@@ -245,7 +497,11 @@ export default function serve() {
                         $.info(
                             `[DOWNLOAD CRON] ${backend_download_cron} started`,
                         );
-                        await gistBackupAction('download');
+                        await runForActiveUsers(async () => {
+                            const settings = $.read(SETTINGS_KEY) || {};
+                            if (authEnabled && !settings?.gistToken) return;
+                            await gistBackupAction('download');
+                        });
                         $.info(
                             `[DOWNLOAD CRON] ${backend_download_cron} finished`,
                         );
@@ -273,7 +529,11 @@ export default function serve() {
                 async function () {
                     try {
                         $.info(`[UPLOAD CRON] ${backend_upload_cron} started`);
-                        await gistBackupAction('upload');
+                        await runForActiveUsers(async () => {
+                            const settings = $.read(SETTINGS_KEY) || {};
+                            if (authEnabled && !settings?.gistToken) return;
+                            await gistBackupAction('upload');
+                        });
                         $.info(`[UPLOAD CRON] ${backend_upload_cron} finished`);
                     } catch (e) {
                         $.error(
@@ -355,7 +615,7 @@ export default function serve() {
             fe_path || path.join(__dirname, 'frontend'),
         );
         const be_merge = eval('process.env.SUB_STORE_BACKEND_MERGE');
-        if (fe_path && !be_merge) {
+        if (fe_path && !be_merge && !authEnabled) {
             try {
                 fs.accessSync(path.join(fe_abs_path, 'index.html'));
             } catch (e) {
@@ -481,7 +741,7 @@ export default function serve() {
                 }
             });
         }
-        if (data_url) {
+        if (data_url && !authEnabled) {
             $.info(`[BACKEND] downloading data from ${data_url}`);
             download(data_url)
                 .then(async (content) => {

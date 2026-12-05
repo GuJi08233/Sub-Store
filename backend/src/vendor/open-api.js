@@ -1,6 +1,10 @@
 /* eslint-disable no-undef */
 import { installConsoleLogCapture } from '@/utils/debug-logs';
 import getFs from '@/runtime/fs';
+import {
+    getCurrentUserContext,
+    persistUserContext,
+} from '@/utils/user-store';
 
 const isQX = typeof $task !== 'undefined';
 const isLoon = typeof $loon !== 'undefined';
@@ -93,6 +97,40 @@ export class OpenAPI {
                 return null;
             }
         })();
+        this._defaultCache = {};
+        this._defaultRoot = {};
+        Object.defineProperty(this, 'cache', {
+            configurable: true,
+            enumerable: true,
+            get() {
+                const ctx = getCurrentUserContext();
+                return ctx ? ctx.cache : this._defaultCache;
+            },
+            set(value) {
+                const ctx = getCurrentUserContext();
+                if (ctx) {
+                    ctx.cache = value;
+                } else {
+                    this._defaultCache = value;
+                }
+            },
+        });
+        Object.defineProperty(this, 'root', {
+            configurable: true,
+            enumerable: true,
+            get() {
+                const ctx = getCurrentUserContext();
+                return ctx ? ctx.root : this._defaultRoot;
+            },
+            set(value) {
+                const ctx = getCurrentUserContext();
+                if (ctx) {
+                    ctx.root = value;
+                } else {
+                    this._defaultRoot = value;
+                }
+            },
+        });
         this.initCache();
         installConsoleLogCapture(this);
 
@@ -193,6 +231,11 @@ export class OpenAPI {
             $persistentStore.write(data, this.name);
         if (isGUIforCores) $Plugins.SubStoreCache.set(this.name, data);
         if (isNode) {
+            const ctx = getCurrentUserContext();
+            if (ctx) {
+                persistUserContext(ctx);
+                return;
+            }
             const basePath =
                 eval('process.env.SUB_STORE_DATA_BASE_PATH') || '.';
 
