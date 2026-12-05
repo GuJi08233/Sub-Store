@@ -15,7 +15,7 @@ import { findShareToken } from '@/restful/token';
 
 export const SESSION_COOKIE_NAME = 'sub_store_session';
 export const VALID_LINK_SOURCE_TYPES = ['all', 'sub', 'col', 'file'];
-export const VALID_SELECTION_MODES = ['all', 'selected'];
+export const VALID_SELECTION_MODES = ['all', 'selected', 'subs'];
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{2,32}$/;
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -93,6 +93,7 @@ function normalizeAuthData(raw) {
             ? raw.customLinks.map((link) => ({
                   ...link,
                   selectionMode: normalizeSelectionMode(link?.selectionMode),
+                  selectedSubs: normalizeNodeKeyList(link?.selectedSubs),
                   selectedNodes: normalizeNodeKeyList(link?.selectedNodes),
                   excludedNodes: normalizeNodeKeyList(link?.excludedNodes),
                   excludeFilter: normalizeExcludeFilter(link?.excludeFilter),
@@ -699,6 +700,7 @@ export function createCustomLink(
         query = '',
         expiresAt = null,
         selectionMode = 'all',
+        selectedSubs = [],
         selectedNodes = [],
         excludedNodes = [],
         excludeFilter = '',
@@ -714,6 +716,7 @@ export function createCustomLink(
     const normalizedMode = normalizeSelectionMode(selectionMode, {
         strict: true,
     });
+    const normalizedSubs = normalizeNodeKeyList(selectedSubs);
     const normalizedSelected = normalizeNodeKeyList(selectedNodes);
     const normalizedExcluded = normalizeNodeKeyList(excludedNodes);
     const normalizedExcludeFilter = normalizeExcludeFilter(excludeFilter, {
@@ -735,6 +738,7 @@ export function createCustomLink(
         target: String(target || '').trim(),
         query: normalizeLinkQuery(query),
         selectionMode: normalizedMode,
+        selectedSubs: normalizedSubs,
         selectedNodes: normalizedSelected,
         excludedNodes: normalizedExcluded,
         excludeFilter: normalizedExcludeFilter,
@@ -788,6 +792,9 @@ export function updateCustomLink(userId, linkId, patch = {}) {
         link.selectionMode = normalizeSelectionMode(patch.selectionMode, {
             strict: true,
         });
+    }
+    if (patch.selectedSubs !== undefined) {
+        link.selectedSubs = normalizeNodeKeyList(patch.selectedSubs);
     }
     if (patch.selectedNodes !== undefined) {
         link.selectedNodes = normalizeNodeKeyList(patch.selectedNodes);
@@ -860,6 +867,21 @@ export function renameSubInCustomLinks(userId, oldSubName, newSubName) {
             });
             if (listChanged) {
                 link.excludedNodes = normalizeNodeKeyList(nextExcluded);
+                changed = true;
+            }
+        }
+
+        if (Array.isArray(link.selectedSubs)) {
+            let subsChanged = false;
+            const nextSubs = link.selectedSubs.map((subName) => {
+                if (subName === oldSubName) {
+                    subsChanged = true;
+                    return newSubName;
+                }
+                return subName;
+            });
+            if (subsChanged) {
+                link.selectedSubs = normalizeNodeKeyList(nextSubs);
                 changed = true;
             }
         }

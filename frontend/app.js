@@ -219,6 +219,17 @@
     return found || exports[0];
   }
 
+  function normalizeClientSelectionMode(mode) {
+    if (mode === 'selected' || mode === 'subs') return mode;
+    return 'all';
+  }
+
+  function getSubNameFromNodeKey(nodeKey) {
+    var str = String(nodeKey || '');
+    var idx = str.indexOf('::');
+    return idx > 0 ? str.slice(0, idx) : '';
+  }
+
   function initDraftForLink(link) {
     if (!link) {
       state.draft = null;
@@ -227,7 +238,8 @@
     state.activeExportId = link.id;
     state.draft = {
       linkId: link.id,
-      selectionMode: link.selectionMode === 'selected' ? 'selected' : 'all',
+      selectionMode: normalizeClientSelectionMode(link.selectionMode),
+      selectedSubs: new Set(Array.isArray(link.selectedSubs) ? link.selectedSubs : []),
       selectedNodes: new Set(Array.isArray(link.selectedNodes) ? link.selectedNodes : []),
       excludedNodes: new Set(Array.isArray(link.excludedNodes) ? link.excludedNodes : []),
     };
@@ -246,8 +258,9 @@
   function isExportDirty() {
     var link = getActiveExportLink();
     if (!link || !state.draft || state.draft.linkId !== link.id) return false;
-    var savedMode = link.selectionMode === 'selected' ? 'selected' : 'all';
+    var savedMode = normalizeClientSelectionMode(link.selectionMode);
     if (state.draft.selectionMode !== savedMode) return true;
+    if (!setsEqual(state.draft.selectedSubs, link.selectedSubs)) return true;
     if (!setsEqual(state.draft.selectedNodes, link.selectedNodes)) return true;
     if (!setsEqual(state.draft.excludedNodes, link.excludedNodes)) return true;
     return false;
@@ -255,6 +268,13 @@
 
   function isNodeChecked(nodeKey) {
     if (!state.draft) return false;
+    if (state.draft.selectionMode === 'subs') {
+      var subName = getSubNameFromNodeKey(nodeKey);
+      if (subName && state.draft.selectedSubs.has(subName)) {
+        return !state.draft.excludedNodes.has(nodeKey);
+      }
+      return state.draft.selectedNodes.has(nodeKey);
+    }
     if (state.draft.selectionMode === 'selected') {
       return state.draft.selectedNodes.has(nodeKey);
     }
@@ -263,6 +283,17 @@
 
   function setNodeChecked(nodeKey, checked) {
     if (!state.draft) return;
+    if (state.draft.selectionMode === 'subs') {
+      var subName = getSubNameFromNodeKey(nodeKey);
+      if (subName && state.draft.selectedSubs.has(subName)) {
+        if (checked) state.draft.excludedNodes.delete(nodeKey);
+        else state.draft.excludedNodes.add(nodeKey);
+      } else {
+        if (checked) state.draft.selectedNodes.add(nodeKey);
+        else state.draft.selectedNodes.delete(nodeKey);
+      }
+      return;
+    }
     if (state.draft.selectionMode === 'selected') {
       if (checked) state.draft.selectedNodes.add(nodeKey);
       else state.draft.selectedNodes.delete(nodeKey);
@@ -270,6 +301,24 @@
       if (checked) state.draft.excludedNodes.delete(nodeKey);
       else state.draft.excludedNodes.add(nodeKey);
     }
+  }
+
+  function clearSubNodeOverrides(subName) {
+    if (!state.draft || !subName) return;
+    var prefix = subName + '::';
+    Array.from(state.draft.selectedNodes).forEach(function (k) {
+      if (k.indexOf(prefix) === 0) state.draft.selectedNodes.delete(k);
+    });
+    Array.from(state.draft.excludedNodes).forEach(function (k) {
+      if (k.indexOf(prefix) === 0) state.draft.excludedNodes.delete(k);
+    });
+  }
+
+  function toggleSubFollow(subName, nextFollow) {
+    if (!state.draft || !subName) return;
+    clearSubNodeOverrides(subName);
+    if (nextFollow) state.draft.selectedSubs.add(subName);
+    else state.draft.selectedSubs.delete(subName);
   }
 
   function compileClientExcludeRegex(pattern) {
@@ -675,7 +724,12 @@
       var baseUrl = location.origin + '/s/' + active.token;
       var expired = active.expiresAt && Date.now() > active.expiresAt;
       var selectionMode = state.draft.selectionMode;
-      var modeLabel = selectionMode === 'selected' ? '白名单自选（仅导出勾选节点）' : '全量排除（导出全部，跳过未勾选）';
+      var modeLabel =
+        selectionMode === 'subs'
+          ? '按订阅同步（勾选的订阅整组自动跟新，同时可对单个节点微调）'
+          : selectionMode === 'selected'
+            ? '自选节点（只导出勾选的节点）'
+            : '全量排除（导出所有订阅节点，跳过取消勾选的）';
 
       html +=
         '<section class="card">' +
@@ -723,6 +777,7 @@
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
               '<span style="font-size:12px;color:var(--text-muted);" title="' + escapeHtml(modeLabel) + '">筛选模式：</span>' +
               '<div class="mode-switch">' +
+                '<button class="mode-opt' + (selectionMode === 'subs' ? ' active' : '') + '" type="button" data-action="set-selection-mode" data-mode="subs">按订阅同步</button>' +
                 '<button class="mode-opt' + (selectionMode === 'selected' ? ' active' : '') + '" type="button" data-action="set-selection-mode" data-mode="selected">自选节点</button>' +
                 '<button class="mode-opt' + (selectionMode === 'all' ? ' active' : '') + '" type="button" data-action="set-selection-mode" data-mode="all">全量排除</button>' +
               '</div>' +
@@ -745,6 +800,56 @@
 
     var ctx = getFilteredNodesContext();
     var poolSubs = state.nodePool.subscriptions || [];
+    var poolSubMap = {};
+    poolSubs.forEach(function (s) {
+      poolSubMap[s.name] = s;
+    });
+
+    if (state.draft && state.draft.selectionMode === 'subs') {
+      html +=
+        '<section class="card follow-panel">' +
+          '<div class="card-title-row">' +
+            '<div>' +
+              '<h2 class="card-title">订阅跟随开关（按订阅整组同步）</h2>' +
+              '<div class="field-hint" style="margin-top:2px;">开启跟随的订阅在机场更新后会自动同步新增节点；未跟随的订阅更新不会进入出口（仍可在下方单独勾选个别节点）。</div>' +
+            '</div>' +
+            '<div class="header-actions">' +
+              '<button class="btn btn-sm" type="button" data-action="follow-all-subs">全部跟随</button>' +
+              '<button class="btn btn-sm" type="button" data-action="unfollow-all-subs">全部取消</button>' +
+            '</div>' +
+          '</div>' +
+          '<div class="follow-grid">';
+      for (var fs = 0; fs < state.subs.length; fs++) {
+        var subItem = state.subs[fs];
+        var isFollowed = state.draft.selectedSubs.has(subItem.name);
+        var pEntry = poolSubMap[subItem.name];
+        var pNodes = pEntry ? pEntry.nodes || [] : [];
+        var checkedInP = 0;
+        for (var pk = 0; pk < pNodes.length; pk++) {
+          if (isNodeChecked(pNodes[pk].key)) checkedInP++;
+        }
+        var isPartial = !isFollowed && checkedInP > 0;
+        var chipCls = 'follow-chip' + (isFollowed ? ' is-following' : isPartial ? ' is-partial' : '');
+        var subTitle = subItem.displayName || subItem.name;
+        var subStateLabel = !pEntry
+          ? isFollowed
+            ? '自动跟随'
+            : '未跟随'
+          : isFollowed
+            ? '自动跟随 (' + checkedInP + '/' + pNodes.length + ')'
+            : isPartial
+              ? '仅单选 (' + checkedInP + '/' + pNodes.length + ')'
+              : '未跟随 (' + pNodes.length + ' 节点)';
+
+        html +=
+          '<button class="' + chipCls + '" type="button" data-action="toggle-sub-follow" data-sub-name="' + escapeHtml(subItem.name) + '">' +
+            '<span class="follow-check">' + (isFollowed ? '✓' : isPartial ? '◐' : '') + '</span>' +
+            '<span class="follow-name">' + escapeHtml(subTitle) + '</span>' +
+            '<span class="follow-meta">' + escapeHtml(subStateLabel) + '</span>' +
+          '</button>';
+      }
+      html += '</div></section>';
+    }
 
     html += '<section class="card">';
     html +=
@@ -756,9 +861,11 @@
             (counts.globalExcludedSelected > 0
               ? '（全局排除规则命中 ' + counts.globalExcludedSelected + ' 个，实际导出 <strong style="color:var(--success);">' + counts.effectiveSelected + '</strong> 个）'
               : '') +
-            (state.draft && state.draft.selectionMode === 'selected'
-              ? '（仅导出现已勾选节点；新增订阅不会自动加入出口）'
-              : '（导出除未勾选外的所有节点；新增订阅默认包含）') +
+            (state.draft && state.draft.selectionMode === 'subs'
+              ? '（已跟随 ' + state.draft.selectedSubs.size + ' 个订阅，可展开单独剔除或补选节点）'
+              : state.draft && state.draft.selectionMode === 'selected'
+                ? '（仅导出现已勾选节点；新增订阅不会自动加入出口）'
+                : '（导出除未勾选外的所有节点；新增订阅默认包含）') +
           '</div>' +
         '</div>' +
         '<div class="header-actions">' +
@@ -856,6 +963,8 @@
         var allCheckedInGroup = grpNodes.length > 0 && checkedInGroup === grpNodes.length;
         var someCheckedInGroup = checkedInGroup > 0 && checkedInGroup < grpNodes.length;
         var isSubRefreshing = Boolean(state.picker.refreshingSubs[subInfo.name]);
+        var isSubMode = Boolean(state.draft && state.draft.selectionMode === 'subs');
+        var isFollowedSub = Boolean(isSubMode && state.draft.selectedSubs.has(subInfo.name));
 
         html += '<div class="sub-group">';
         html +=
@@ -869,6 +978,11 @@
                 '<span>' + (collapsed ? '▸' : '▾') + '</span>' +
                 '<span>' + escapeHtml(subInfo.displayName || subInfo.name) + '</span>' +
                 '<span class="badge badge-muted">' + checkedInGroup + ' / ' + grpNodes.length + '</span>' +
+                (isSubMode
+                  ? (isFollowedSub
+                      ? '<span class="badge badge-ok">自动跟随更新</span>'
+                      : '<span class="badge badge-muted">未跟随</span>')
+                  : '') +
                 (subInfo.filteredOutCount > 0
                   ? '<span class="badge badge-muted" title="已被订阅排除规则自动过滤：' + escapeHtml(subInfo.excludeFilter || '') + '">已滤杂项 ' + subInfo.filteredOutCount + '</span>'
                   : '') +
@@ -877,6 +991,11 @@
               '</div>' +
             '</div>' +
             '<div class="header-actions">' +
+              (isSubMode
+                ? '<button class="btn btn-sm" type="button" data-action="toggle-sub-follow" data-sub-name="' + escapeHtml(subInfo.name) + '">' +
+                    (isFollowedSub ? '取消跟随' : '跟随订阅') +
+                  '</button>'
+                : '') +
               '<button class="btn btn-sm" type="button" data-action="refresh-single-sub" data-sub-name="' + escapeHtml(subInfo.name) + '"' + (isSubRefreshing ? ' disabled' : '') + '>' +
                 (isSubRefreshing ? '刷新中…' : '刷新') +
               '</button>' +
@@ -1389,7 +1508,7 @@
     var isEdit = Boolean(existingLink);
     var currentTarget = existingLink ? existingLink.target || '' : '';
     var currentExp = existingLink && existingLink.expiresAt ? new Date(existingLink.expiresAt).toISOString().slice(0, 16) : '';
-    var currentMode = existingLink ? existingLink.selectionMode || 'all' : 'selected';
+    var currentMode = existingLink ? normalizeClientSelectionMode(existingLink.selectionMode) : 'subs';
 
     var targetOptions = ['', 'ClashMeta', 'sing-box', 'Shadowrocket', 'Surge', 'Loon', 'Stash', 'QuantumultX', 'URI', 'JSON'];
     var optsHtml = '';
@@ -1427,8 +1546,9 @@
           ? '<div class="field">' +
               '<label>节点筛选模式</label>' +
               '<select class="select" name="selectionMode">' +
-                '<option value="selected"' + (currentMode === 'selected' ? ' selected' : '') + '>自选节点（只导出勾选的节点，推荐）</option>' +
-                '<option value="all"' + (currentMode === 'all' ? ' selected' : '') + '>全量排除（导出全部节点，仅跳过取消勾选的）</option>' +
+                '<option value="subs"' + (currentMode === 'subs' ? ' selected' : '') + '>按订阅同步（推荐：勾选订阅自动跟更新，也可单选/排除节点）</option>' +
+                '<option value="selected"' + (currentMode === 'selected' ? ' selected' : '') + '>自选节点（只导出勾选的节点）</option>' +
+                '<option value="all"' + (currentMode === 'all' ? ' selected' : '') + '>全量排除（导出全部订阅，仅跳过取消勾选的）</option>' +
               '</select>' +
             '</div>'
           : '') +
@@ -1642,14 +1762,15 @@
         body: {
           name: '自用统一出口',
           sourceType: 'all',
-          selectionMode: 'selected',
+          selectionMode: 'subs',
+          selectedSubs: [],
           selectedNodes: [],
           excludedNodes: [],
         },
       });
       state.links.unshift(created);
       initDraftForLink(created);
-      showToast('已创建统一出口，请在下方勾选需要导出的节点并保存', 'ok');
+      showToast('已创建统一出口，请在下方选择要跟随的订阅或节点并保存', 'ok');
       renderCurrentView();
     } catch (err) {
       showToast('创建失败：' + err.message, 'err');
@@ -1667,6 +1788,7 @@
         method: 'PATCH',
         body: {
           selectionMode: state.draft.selectionMode,
+          selectedSubs: Array.from(state.draft.selectedSubs),
           selectedNodes: Array.from(state.draft.selectedNodes),
           excludedNodes: Array.from(state.draft.excludedNodes),
         },
@@ -1686,31 +1808,56 @@
   }
 
   function convertSelectionMode(nextMode) {
+    nextMode = normalizeClientSelectionMode(nextMode);
     if (!state.draft || state.draft.selectionMode === nextMode) return;
-    var loadedKeys = [];
-    (state.nodePool.subscriptions || []).forEach(function (sg) {
-      (sg.nodes || []).forEach(function (n) {
-        loadedKeys.push(n.key);
-      });
-    });
 
-    if (nextMode === 'all') {
+    var checkedKeySet = new Set();
+    var subs = state.nodePool.subscriptions || [];
+    for (var i = 0; i < subs.length; i++) {
+      var nodes = subs[i].nodes || [];
+      for (var j = 0; j < nodes.length; j++) {
+        if (isNodeChecked(nodes[j].key)) {
+          checkedKeySet.add(nodes[j].key);
+        }
+      }
+    }
+
+    if (nextMode === 'subs') {
+      var nextSubs = new Set();
+      var nextSel = new Set();
+      for (var s = 0; s < subs.length; s++) {
+        var sg = subs[s];
+        var sgNodes = sg.nodes || [];
+        var checkedInSg = [];
+        for (var k = 0; k < sgNodes.length; k++) {
+          if (checkedKeySet.has(sgNodes[k].key)) checkedInSg.push(sgNodes[k].key);
+        }
+        if (sgNodes.length > 0 && checkedInSg.length === sgNodes.length) {
+          nextSubs.add(sg.name);
+        } else {
+          checkedInSg.forEach(function (key) {
+            nextSel.add(key);
+          });
+        }
+      }
+      state.draft.selectedSubs = nextSubs;
+      state.draft.selectedNodes = nextSel;
+      state.draft.excludedNodes = new Set();
+      state.draft.selectionMode = 'subs';
+    } else if (nextMode === 'all') {
       var nextExcluded = new Set();
-      for (var i = 0; i < loadedKeys.length; i++) {
-        if (!state.draft.selectedNodes.has(loadedKeys[i])) {
-          nextExcluded.add(loadedKeys[i]);
+      for (var a = 0; a < subs.length; a++) {
+        var aNodes = subs[a].nodes || [];
+        for (var b = 0; b < aNodes.length; b++) {
+          if (!checkedKeySet.has(aNodes[b].key)) {
+            nextExcluded.add(aNodes[b].key);
+          }
         }
       }
       state.draft.excludedNodes = nextExcluded;
       state.draft.selectionMode = 'all';
     } else {
-      var nextSelected = new Set();
-      for (var j = 0; j < loadedKeys.length; j++) {
-        if (!state.draft.excludedNodes.has(loadedKeys[j])) {
-          nextSelected.add(loadedKeys[j]);
-        }
-      }
-      state.draft.selectedNodes = nextSelected;
+      state.draft.selectedNodes = checkedKeySet;
       state.draft.selectionMode = 'selected';
     }
     renderCurrentView();
@@ -1830,7 +1977,34 @@
     }
 
     if (action === 'set-selection-mode') {
-      convertSelectionMode(el.dataset.mode === 'all' ? 'all' : 'selected');
+      convertSelectionMode(el.dataset.mode);
+      return;
+    }
+
+    if (action === 'toggle-sub-follow') {
+      var fSubName = el.dataset.subName;
+      if (!fSubName || !state.draft) return;
+      toggleSubFollow(fSubName, !state.draft.selectedSubs.has(fSubName));
+      renderCurrentView();
+      return;
+    }
+
+    if (action === 'follow-all-subs') {
+      if (!state.draft) return;
+      state.subs.forEach(function (s) {
+        if (s && s.name) toggleSubFollow(s.name, true);
+      });
+      renderCurrentView();
+      return;
+    }
+
+    if (action === 'unfollow-all-subs') {
+      if (!state.draft) return;
+      state.subs.forEach(function (s) {
+        if (s && s.name) toggleSubFollow(s.name, false);
+      });
+      state.draft.selectedSubs.clear();
+      renderCurrentView();
       return;
     }
 
@@ -2247,7 +2421,7 @@
       try {
         if (!linkId) {
           payload.sourceType = 'all';
-          payload.selectionMode = String(fd.get('selectionMode') || 'selected');
+          payload.selectionMode = normalizeClientSelectionMode(String(fd.get('selectionMode') || 'subs'));
           var created = await apiFetch('/auth/api/links', { method: 'POST', body: payload });
           state.links.unshift(created);
           initDraftForLink(created);

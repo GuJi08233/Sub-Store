@@ -272,8 +272,14 @@ async function handleUnifiedSubscription(req, res, next) {
                     prettyYaml,
                 };
 
-                const selectionMode =
-                    link.selectionMode === 'selected' ? 'selected' : 'all';
+                const selectionMode = ['all', 'selected', 'subs'].includes(
+                    link.selectionMode,
+                )
+                    ? link.selectionMode
+                    : 'all';
+                const selectedSubsSet = new Set(
+                    Array.isArray(link.selectedSubs) ? link.selectedSubs : [],
+                );
                 const selectedSet = new Set(
                     Array.isArray(link.selectedNodes) ? link.selectedNodes : [],
                 );
@@ -285,7 +291,18 @@ async function handleUnifiedSubscription(req, res, next) {
                 const allSubs = Array.isArray(rawSubs) ? rawSubs : [];
 
                 let targetSubs;
-                if (selectionMode === 'selected') {
+                if (selectionMode === 'subs') {
+                    const neededSubNames = new Set([
+                        ...selectedSubsSet,
+                        ...extractSubNamesFromNodeKeys(selectedSet),
+                    ]);
+                    targetSubs =
+                        neededSubNames.size === 0
+                            ? []
+                            : allSubs.filter(
+                                  (s) => s?.name && neededSubNames.has(s.name),
+                              );
+                } else if (selectionMode === 'selected') {
                     if (selectedSet.size === 0) {
                         targetSubs = [];
                     } else {
@@ -326,6 +343,7 @@ async function handleUnifiedSubscription(req, res, next) {
                                                 : true,
                                     });
                                 return {
+                                    subName: sub.name,
                                     prefix: getSubNodePrefix(sub),
                                     items: assignNodeKeys(sub.name, proxies),
                                 };
@@ -338,17 +356,28 @@ async function handleUnifiedSubscription(req, res, next) {
                                         err?.message ?? err
                                     }`,
                                 );
-                                return { prefix: '', items: [] };
+                                return {
+                                    subName: sub.name,
+                                    prefix: '',
+                                    items: [],
+                                };
                             }
                         }),
                     );
 
-                    for (const { prefix, items } of perSubResults) {
+                    for (const { subName, prefix, items } of perSubResults) {
+                        const isFollowedSub = selectedSubsSet.has(subName);
                         for (const { key, proxy } of items) {
-                            const keep =
-                                selectionMode === 'selected'
-                                    ? selectedSet.has(key)
-                                    : !excludedSet.has(key);
+                            let keep;
+                            if (selectionMode === 'subs') {
+                                keep = isFollowedSub
+                                    ? !excludedSet.has(key)
+                                    : selectedSet.has(key);
+                            } else if (selectionMode === 'selected') {
+                                keep = selectedSet.has(key);
+                            } else {
+                                keep = !excludedSet.has(key);
+                            }
                             if (!keep) continue;
                             const rawName = String(proxy?.name ?? '');
                             if (linkExcludeRe && linkExcludeRe.test(rawName)) {

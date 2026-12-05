@@ -1181,4 +1181,111 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
         expect(exportClash.text).to.include('官网镜像 | 香港 01');
         expect(exportClash.text).to.not.include('套餐重置日：15号');
     });
+
+    it('19. supports hybrid subs mode (followed subs auto-include updates, unfollowed reserve ignores updates, per-node overrides & rename migration)', async function () {
+        await httpRequest(baseUrl, '/api/subs', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: 'sub-follow-on',
+                displayName: '跟随主力',
+                source: 'local',
+                content: [
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@fo1.example.com:8388#F-1',
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@fo2.example.com:8388#F-2',
+                ].join('\n'),
+            },
+        });
+
+        await httpRequest(baseUrl, '/api/subs', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: 'sub-follow-off',
+                displayName: '未跟随备用',
+                source: 'local',
+                content: [
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@rf1.example.com:8388#R-1',
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@rf2.example.com:8388#R-2',
+                ].join('\n'),
+            },
+        });
+
+        const createRes = await httpRequest(baseUrl, '/auth/api/links', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: '混合跟随出口',
+                sourceType: 'all',
+                selectionMode: 'subs',
+                selectedSubs: ['sub-follow-on'],
+                excludedNodes: ['sub-follow-on::F-2'],
+                selectedNodes: ['sub-follow-off::R-1'],
+            },
+        });
+        expect(createRes.status).to.equal(201);
+        const link = createRes.json.data;
+
+        const export1 = await httpRequest(baseUrl, `/s/${link.token}/JSON`);
+        expect(export1.status).to.equal(200);
+        expect(JSON.parse(export1.text).map((n) => n.name)).to.deep.equal([
+            'F-1',
+            'R-1',
+        ]);
+
+        // Both subscriptions receive a new node update
+        await httpRequest(baseUrl, '/api/sub/sub-follow-on', {
+            method: 'PATCH',
+            cookie: adminCookie,
+            body: {
+                content: [
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@fo1.example.com:8388#F-1',
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@fo2.example.com:8388#F-2',
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@fo3.example.com:8388#F-3',
+                ].join('\n'),
+            },
+        });
+        await httpRequest(baseUrl, '/api/sub/sub-follow-off', {
+            method: 'PATCH',
+            cookie: adminCookie,
+            body: {
+                content: [
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@rf1.example.com:8388#R-1',
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@rf2.example.com:8388#R-2',
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@rf3.example.com:8388#R-3',
+                ].join('\n'),
+            },
+        });
+
+        const export2 = await httpRequest(baseUrl, `/s/${link.token}/JSON`);
+        expect(export2.status).to.equal(200);
+        expect(JSON.parse(export2.text).map((n) => n.name)).to.deep.equal([
+            'F-1',
+            'F-3',
+            'R-1',
+        ]);
+
+        // Rename followed sub -> selectedSubs and excludedNodes must migrate seamlessly
+        const renameRes = await httpRequest(baseUrl, '/api/sub/sub-follow-on', {
+            method: 'PATCH',
+            cookie: adminCookie,
+            body: { name: 'sub-follow-on-v2' },
+        });
+        expect(renameRes.status).to.equal(200);
+
+        const export3 = await httpRequest(baseUrl, `/s/${link.token}/JSON`);
+        expect(export3.status).to.equal(200);
+        expect(JSON.parse(export3.text).map((n) => n.name)).to.deep.equal([
+            'F-1',
+            'F-3',
+            'R-1',
+        ]);
+
+        const linksRes = await httpRequest(baseUrl, '/auth/api/links', {
+            cookie: adminCookie,
+        });
+        const migrated = linksRes.json.data.find((l) => l.id === link.id);
+        expect(migrated.selectedSubs).to.deep.equal(['sub-follow-on-v2']);
+        expect(migrated.excludedNodes).to.deep.equal(['sub-follow-on-v2::F-2']);
+    });
 });
