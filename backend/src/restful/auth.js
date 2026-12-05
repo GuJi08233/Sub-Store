@@ -169,6 +169,16 @@ function getSubNodePrefix(sub) {
     return typeof sub?.nodePrefix === 'string' ? sub.nodePrefix : '';
 }
 
+function compileExcludeRegex(pattern) {
+    const trimmed = String(pattern || '').trim();
+    if (!trimmed) return null;
+    try {
+        return new RegExp(trimmed, 'i');
+    } catch {
+        return null;
+    }
+}
+
 function extractSubNamesFromNodeKeys(keys) {
     const names = new Set();
     for (const key of keys) {
@@ -185,13 +195,15 @@ async function fetchSubscriptionProxies(
     sub,
     { noCache = false, proxy, ua, noFlow = true } = {},
 ) {
-    if (!sub || !sub.name) return [];
+    if (!sub || !sub.name) {
+        return { proxies: [], filteredOutCount: 0 };
+    }
     if (
         sub.source === 'local' &&
         !['localFirst', 'remoteFirst'].includes(sub.mergeSources) &&
         !String(sub.content || '').trim()
     ) {
-        return [];
+        return { proxies: [], filteredOutCount: 0 };
     }
 
     const proxies = await produceArtifact({
@@ -205,7 +217,21 @@ async function fetchSubscriptionProxies(
         noFlow,
         ignoreFailedRemoteSub: false,
     });
-    return Array.isArray(proxies) ? proxies : [];
+    const list = Array.isArray(proxies) ? proxies : [];
+    const subExcludeRe = compileExcludeRegex(sub.excludeFilter);
+    if (!subExcludeRe) {
+        return { proxies: list, filteredOutCount: 0 };
+    }
+    const kept = [];
+    let filteredOutCount = 0;
+    for (const item of list) {
+        if (subExcludeRe.test(String(item?.name ?? ''))) {
+            filteredOutCount++;
+        } else {
+            kept.push(item);
+        }
+    }
+    return { proxies: kept, filteredOutCount };
 }
 
 async function handleUnifiedSubscription(req, res, next) {
@@ -273,6 +299,7 @@ async function handleUnifiedSubscription(req, res, next) {
                     targetSubs = allSubs.filter((s) => Boolean(s?.name));
                 }
 
+                const linkExcludeRe = compileExcludeRegex(link.excludeFilter);
                 const strictSubError =
                     mergedQuery.ignoreFailedRemoteSub === false ||
                     mergedQuery.ignoreFailedRemoteSub === 'false';
@@ -284,9 +311,8 @@ async function handleUnifiedSubscription(req, res, next) {
                     const perSubResults = await Promise.all(
                         targetSubs.map(async (sub) => {
                             try {
-                                const proxies = await fetchSubscriptionProxies(
-                                    sub,
-                                    {
+                                const { proxies } =
+                                    await fetchSubscriptionProxies(sub, {
                                         noCache: isTruthyFlag(
                                             mergedQuery.noCache,
                                         ),
@@ -298,8 +324,7 @@ async function handleUnifiedSubscription(req, res, next) {
                                                       mergedQuery.noFlow,
                                                   )
                                                 : true,
-                                    },
-                                );
+                                    });
                                 return {
                                     prefix: getSubNodePrefix(sub),
                                     items: assignNodeKeys(sub.name, proxies),
@@ -324,18 +349,19 @@ async function handleUnifiedSubscription(req, res, next) {
                                 selectionMode === 'selected'
                                     ? selectedSet.has(key)
                                     : !excludedSet.has(key);
-                            if (keep) {
-                                filteredProxies.push(
-                                    prefix
-                                        ? {
-                                              ...proxy,
-                                              name: `${prefix}${String(
-                                                  proxy?.name ?? '',
-                                              )}`,
-                                          }
-                                        : proxy,
-                                );
+                            if (!keep) continue;
+                            const rawName = String(proxy?.name ?? '');
+                            if (linkExcludeRe && linkExcludeRe.test(rawName)) {
+                                continue;
                             }
+                            filteredProxies.push(
+                                prefix
+                                    ? {
+                                          ...proxy,
+                                          name: `${prefix}${rawName}`,
+                                      }
+                                    : proxy,
+                            );
                         }
                     }
                 }
@@ -666,14 +692,12 @@ export default function registerAuthRoutes($app) {
                 const subscriptions = await Promise.all(
                     targetSubs.map(async (sub) => {
                         try {
-                            const proxies = await fetchSubscriptionProxies(
-                                sub,
-                                {
+                            const { proxies, filteredOutCount } =
+                                await fetchSubscriptionProxies(sub, {
                                     noCache: refresh,
                                     ua: reqUa,
                                     noFlow: true,
-                                },
-                            );
+                                });
                             const prefix = getSubNodePrefix(sub);
                             const keyed = assignNodeKeys(sub.name, proxies);
                             const nodes = keyed.map(({ key, proxy }) => {
@@ -702,6 +726,10 @@ export default function registerAuthRoutes($app) {
                                 name: sub.name,
                                 displayName: sub.displayName || sub.name,
                                 nodePrefix: prefix,
+                                excludeFilter: String(
+                                    sub.excludeFilter || '',
+                                ).trim(),
+                                filteredOutCount,
                                 source: sub.source || 'remote',
                                 url: sub.url || '',
                                 status: 'ok',
@@ -714,6 +742,10 @@ export default function registerAuthRoutes($app) {
                                 name: sub.name,
                                 displayName: sub.displayName || sub.name,
                                 nodePrefix: getSubNodePrefix(sub),
+                                excludeFilter: String(
+                                    sub.excludeFilter || '',
+                                ).trim(),
+                                filteredOutCount: 0,
                                 source: sub.source || 'remote',
                                 url: sub.url || '',
                                 status: 'error',

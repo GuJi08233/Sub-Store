@@ -11,6 +11,8 @@
     { label: 'URI', target: 'URI' },
   ];
 
+  var COMMON_EXCLUDE_FILTER = '流量|剩余|到期|套餐|官网|网址|切换|重置|过期|更新|通知|群|失联|邀请|返利';
+
   var VIEW_TITLES = {
     export: '统一出口',
     subs: '订阅储备池',
@@ -270,18 +272,43 @@
     }
   }
 
-  function countLoadedSelectedNodes() {
+  function compileClientExcludeRegex(pattern) {
+    var trimmed = String(pattern || '').trim();
+    if (!trimmed) return null;
+    try {
+      return new RegExp(trimmed, 'i');
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function countLoadedSelectedNodes(excludeRe) {
     var subs = state.nodePool.subscriptions || [];
     var total = 0;
     var selected = 0;
+    var globalExcludedSelected = 0;
     for (var i = 0; i < subs.length; i++) {
       var nodes = subs[i].nodes || [];
       for (var j = 0; j < nodes.length; j++) {
         total++;
-        if (isNodeChecked(nodes[j].key)) selected++;
+        var node = nodes[j];
+        if (isNodeChecked(node.key)) {
+          selected++;
+          if (excludeRe) {
+            var rawName = node.originalName != null ? node.originalName : node.name;
+            if (excludeRe.test(String(rawName || ''))) {
+              globalExcludedSelected++;
+            }
+          }
+        }
       }
     }
-    return { selected: selected, total: total };
+    return {
+      selected: selected,
+      total: total,
+      globalExcludedSelected: globalExcludedSelected,
+      effectiveSelected: Math.max(0, selected - globalExcludedSelected),
+    };
   }
 
   function applyTheme(theme) {
@@ -565,11 +592,13 @@
     };
   }
 
-  function renderNodeRow(node, showSubTag) {
+  function renderNodeRow(node, showSubTag, excludeRe) {
     var checked = isNodeChecked(node.key);
+    var rawName = node.originalName != null ? node.originalName : node.name;
+    var matchedExclude = Boolean(excludeRe && excludeRe.test(String(rawName || '')));
     var protoClass = 'proto-' + String(node.type || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
     return (
-      '<div class="node-row' + (checked ? ' is-checked' : '') + '" data-action="toggle-node" data-node-key="' + escapeHtml(node.key) + '">' +
+      '<div class="node-row' + (checked ? ' is-checked' : '') + '"' + (matchedExclude ? ' style="opacity:0.62;"' : '') + ' data-action="toggle-node" data-node-key="' + escapeHtml(node.key) + '">' +
         '<input class="node-check" type="checkbox" ' + (checked ? 'checked' : '') + ' tabindex="-1" />' +
         '<div class="node-main">' +
           '<div class="node-name">' + escapeHtml(node.name || '(未命名节点)') + '</div>' +
@@ -577,6 +606,7 @@
             '<span class="proto-badge ' + protoClass + '">' + escapeHtml(node.type || 'unknown') + '</span>' +
             '<span class="mono">' + escapeHtml(node.server || '-') + (node.port ? ':' + escapeHtml(node.port) : '') + '</span>' +
             (showSubTag ? '<span class="mini-tag">' + escapeHtml(node.subDisplayName || node.subName) + '</span>' : '') +
+            (matchedExclude ? '<span class="badge badge-warn">全局规则已排除</span>' : '') +
           '</div>' +
         '</div>' +
         '<div class="node-tags">' +
@@ -591,7 +621,8 @@
   function renderExportView() {
     var exportLinks = getExportLinks();
     var active = getActiveExportLink();
-    var counts = countLoadedSelectedNodes();
+    var activeExcludeRe = active ? compileClientExcludeRegex(active.excludeFilter) : null;
+    var counts = countLoadedSelectedNodes(activeExcludeRe);
     var dirty = isExportDirty();
 
     var html =
@@ -656,6 +687,11 @@
               '</span>' +
               '<span class="badge badge-muted">默认格式：' + escapeHtml(active.target || '按客户端自动识别') + '</span>' +
               '<span class="badge badge-muted">已拉取 ' + Number(active.accessCount || 0) + ' 次</span>' +
+              (active.excludeFilter
+                ? '<span class="badge badge-warn" title="全局排除正则：' + escapeHtml(active.excludeFilter) + '">全局排除：' +
+                  escapeHtml(active.excludeFilter.length > 22 ? active.excludeFilter.slice(0, 22) + '…' : active.excludeFilter) +
+                  '</span>'
+                : '') +
             '</div>' +
             '<div class="header-actions">' +
               '<button class="btn btn-sm" type="button" data-action="toggle-export-enabled" data-link-id="' + escapeHtml(active.id) + '">' +
@@ -717,6 +753,9 @@
           '<h2 class="card-title">节点勾选工作台</h2>' +
           '<div class="field-hint" style="margin-top:2px;">' +
             '当前已选 <strong style="color:var(--primary);">' + counts.selected + '</strong> / ' + counts.total + ' 个在线节点' +
+            (counts.globalExcludedSelected > 0
+              ? '（全局排除规则命中 ' + counts.globalExcludedSelected + ' 个，实际导出 <strong style="color:var(--success);">' + counts.effectiveSelected + '</strong> 个）'
+              : '') +
             (state.draft && state.draft.selectionMode === 'selected'
               ? '（仅导出现已勾选节点；新增订阅不会自动加入出口）'
               : '（导出除未勾选外的所有节点；新增订阅默认包含）') +
@@ -798,7 +837,7 @@
       } else {
         html += '<div class="sub-group"><div class="node-list">';
         for (var f = 0; f < ctx.flat.length; f++) {
-          html += renderNodeRow(ctx.flat[f], true);
+          html += renderNodeRow(ctx.flat[f], true, activeExcludeRe);
         }
         html += '</div></div>';
       }
@@ -830,6 +869,9 @@
                 '<span>' + (collapsed ? '▸' : '▾') + '</span>' +
                 '<span>' + escapeHtml(subInfo.displayName || subInfo.name) + '</span>' +
                 '<span class="badge badge-muted">' + checkedInGroup + ' / ' + grpNodes.length + '</span>' +
+                (subInfo.filteredOutCount > 0
+                  ? '<span class="badge badge-muted" title="已被订阅排除规则自动过滤：' + escapeHtml(subInfo.excludeFilter || '') + '">已滤杂项 ' + subInfo.filteredOutCount + '</span>'
+                  : '') +
                 (subInfo.source === 'local' ? '<span class="badge badge-muted">本地</span>' : '') +
                 (subInfo.status === 'error' ? '<span class="badge badge-err">拉取失败</span>' : '') +
               '</div>' +
@@ -853,7 +895,7 @@
           if (grpNodes.length > 0) {
             html += '<div class="node-list">';
             for (var r = 0; r < grpNodes.length; r++) {
-              html += renderNodeRow(grpNodes[r], false);
+              html += renderNodeRow(grpNodes[r], false, activeExcludeRe);
             }
             html += '</div>';
           } else if (subInfo.status !== 'error') {
@@ -988,6 +1030,7 @@
             '<div style="display:flex;gap:5px;flex-shrink:0;flex-wrap:wrap;">' +
               '<span class="badge badge-muted">' + (isLocal ? '本地节点' : '远程订阅') + '</span>' +
               (sub.nodePrefix ? '<span class="badge badge-muted" title="节点前缀">前缀：' + escapeHtml(sub.nodePrefix) + '</span>' : '') +
+              (sub.excludeFilter ? '<span class="badge badge-muted" title="排除正则：' + escapeHtml(sub.excludeFilter) + '">已配过滤</span>' : '') +
               statusBadge +
             '</div>' +
           '</div>' +
@@ -1333,6 +1376,15 @@
           '<label>默认输出格式</label>' +
           '<select class="select" name="target">' + optsHtml + '</select>' +
         '</div>' +
+        '<div class="field">' +
+          '<label>全局排除节点（正则，可选，对所有订阅生效）</label>' +
+          '<input class="input mono" id="exportExcludeFilterInput" name="excludeFilter" placeholder="例如：流量|套餐|官网|切换|重置（留空不过滤）" value="' + escapeHtml(existingLink ? existingLink.excludeFilter || '' : '') + '" />' +
+          '<div class="client-chips" style="margin-top:6px;">' +
+            '<button class="chip-btn" type="button" data-action="fill-export-exclude" data-preset="common">填入常见杂项规则</button>' +
+            '<button class="chip-btn" type="button" data-action="fill-export-exclude" data-preset="clear">清空</button>' +
+          '</div>' +
+          '<div class="field-hint">匹配原始节点名称（不区分大小写），导出统一链接时自动跳过命中节点，配合“全量排除”模式最好用。</div>' +
+        '</div>' +
         (!isEdit
           ? '<div class="field">' +
               '<label>节点筛选模式</label>' +
@@ -1377,6 +1429,7 @@
     var source = existingSub && existingSub.source === 'local' ? 'local' : 'remote';
     var displayName = existingSub ? existingSub.displayName || existingSub.name : '';
     var nodePrefix = existingSub && typeof existingSub.nodePrefix === 'string' ? existingSub.nodePrefix : '';
+    var excludeFilter = existingSub && typeof existingSub.excludeFilter === 'string' ? existingSub.excludeFilter : '';
 
     openModal(
       '<div class="modal-header">' +
@@ -1403,6 +1456,15 @@
             '<button class="chip-btn" type="button" data-action="fill-node-prefix" data-template="clear">清空</button>' +
           '</div>' +
           '<div class="field-hint" id="subPrefixPreview">' + escapeHtml(formatPrefixPreviewText(nodePrefix)) + '</div>' +
+        '</div>' +
+        '<div class="field">' +
+          '<label>拉取时排除节点（正则，可选）</label>' +
+          '<input class="input mono" id="subExcludeFilterInput" name="excludeFilter" placeholder="例如：流量|套餐|官网|切换|重置（留空不过滤）" value="' + escapeHtml(excludeFilter) + '" />' +
+          '<div class="client-chips" style="margin-top:6px;">' +
+            '<button class="chip-btn" type="button" data-action="fill-sub-exclude" data-preset="common">填入常见杂项规则</button>' +
+            '<button class="chip-btn" type="button" data-action="fill-sub-exclude" data-preset="clear">清空</button>' +
+          '</div>' +
+          '<div class="field-hint">按原始节点名过滤（不区分大小写），预览节点列表和所有出口链接都会自动剔除命中项。</div>' +
         '</div>' +
         '<div class="field' + (source === 'local' ? ' hidden' : '') + '" id="subRemoteField">' +
           '<label>订阅链接（支持多条，每行一个）</label>' +
@@ -1469,7 +1531,13 @@
     } else if (nodes.length === 0) {
       body = '<div class="loading-box">该订阅下暂无节点</div>';
     } else {
-      body = '<div class="sub-group" style="max-height:55vh;overflow-y:auto;"><div class="node-list">';
+      if (poolEntry.filteredOutCount > 0) {
+        body +=
+          '<div class="field-hint" style="margin-bottom:8px;">' +
+            '已按本订阅规则自动过滤 <strong>' + poolEntry.filteredOutCount + '</strong> 个杂项节点（正则：<span class="mono">' + escapeHtml(poolEntry.excludeFilter || '') + '</span>）' +
+          '</div>';
+      }
+      body += '<div class="sub-group" style="max-height:55vh;overflow-y:auto;"><div class="node-list">';
       for (var i = 0; i < nodes.length; i++) {
         var n = nodes[i];
         var protoClass = 'proto-' + String(n.type || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
@@ -1851,6 +1919,22 @@
       return;
     }
 
+    if (action === 'fill-sub-exclude') {
+      var subExInput = document.getElementById('subExcludeFilterInput');
+      if (subExInput) {
+        subExInput.value = el.dataset.preset === 'common' ? COMMON_EXCLUDE_FILTER : '';
+      }
+      return;
+    }
+
+    if (action === 'fill-export-exclude') {
+      var expExInput = document.getElementById('exportExcludeFilterInput');
+      if (expExInput) {
+        expExInput.value = el.dataset.preset === 'common' ? COMMON_EXCLUDE_FILTER : '';
+      }
+      return;
+    }
+
     if (action === 'delete-sub') {
       var delSubName = el.dataset.subName;
       var subObj = state.subs.find(function (s) {
@@ -2118,6 +2202,7 @@
       var payload = {
         name: String(fd.get('name') || '').trim(),
         target: String(fd.get('target') || '').trim(),
+        excludeFilter: String(fd.get('excludeFilter') || '').trim(),
         expiresAt: expiresAt,
       };
 
@@ -2158,6 +2243,7 @@
       var source = String(sfd.get('source') || 'remote');
       var displayName = String(sfd.get('displayName') || '').trim();
       var nodePrefix = String(sfd.get('nodePrefix') || '');
+      var excludeFilter = String(sfd.get('excludeFilter') || '').trim();
       var slugRaw = String(sfd.get('slugName') || '').trim();
       var url = String(sfd.get('url') || '').trim();
       var content = String(sfd.get('content') || '');
@@ -2195,6 +2281,7 @@
           name: finalSlug,
           displayName: displayName,
           nodePrefix: nodePrefix,
+          excludeFilter: excludeFilter,
           source: source,
           url: source === 'remote' ? url : '',
           content: source === 'local' ? content : '',

@@ -1090,4 +1090,95 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
             await new Promise((resolve) => tgServer.close(resolve));
         }
     });
+
+    it('18. validates and applies regex excludeFilter per-subscription and globally on original node names', async function () {
+        const badSubRes = await httpRequest(baseUrl, '/api/subs', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: 'bad-regex-sub',
+                source: 'local',
+                content: 'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@bad.example.com:8388#Test',
+                excludeFilter: '[unclosed',
+            },
+        });
+        expect(badSubRes.status).to.equal(400);
+
+        const badLinkRes = await httpRequest(baseUrl, '/auth/api/links', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: 'bad-regex-link',
+                sourceType: 'all',
+                excludeFilter: '[unclosed',
+            },
+        });
+        expect(badLinkRes.status).to.equal(400);
+
+        const subRes = await httpRequest(baseUrl, '/api/subs', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: 'sub-filter-test',
+                displayName: '过滤测试订阅',
+                nodePrefix: '官网镜像 | ',
+                excludeFilter: '流量|官网',
+                source: 'local',
+                content: [
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@f1.example.com:8388#香港 01',
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@f2.example.com:8388#日本 01',
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@f3.example.com:8388#剩余流量：88GB',
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@f4.example.com:8388#官网地址：example.com',
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@f5.example.com:8388#套餐重置日：15号',
+                ].join('\n'),
+            },
+        });
+        expect(subRes.status).to.equal(201);
+
+        const poolRes = await httpRequest(
+            baseUrl,
+            '/auth/api/nodes?sub=sub-filter-test',
+            { cookie: adminCookie },
+        );
+        expect(poolRes.status).to.equal(200);
+        const subGroup = poolRes.json.data.subscriptions[0];
+        expect(subGroup.excludeFilter).to.equal('流量|官网');
+        expect(subGroup.filteredOutCount).to.equal(2);
+        // nodePrefix containing "官网" must not trigger excludeFilter on valid nodes
+        expect(subGroup.nodes.map((n) => n.name)).to.deep.equal([
+            '官网镜像 | 香港 01',
+            '官网镜像 | 日本 01',
+            '官网镜像 | 套餐重置日：15号',
+        ]);
+
+        const linkRes = await httpRequest(baseUrl, '/auth/api/links', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: '全量防杂项出口',
+                sourceType: 'all',
+                selectionMode: 'all',
+                excludeFilter: '套餐|重置|切换',
+            },
+        });
+        expect(linkRes.status).to.equal(201);
+        const link = linkRes.json.data;
+
+        const exportJson = await httpRequest(baseUrl, `/s/${link.token}/JSON`);
+        expect(exportJson.status).to.equal(200);
+        const exportedNames = JSON.parse(exportJson.text).map((n) => n.name);
+        expect(exportedNames).to.include('官网镜像 | 香港 01');
+        expect(exportedNames).to.include('官网镜像 | 日本 01');
+        expect(exportedNames).to.not.include('官网镜像 | 剩余流量：88GB');
+        expect(exportedNames).to.not.include('官网镜像 | 官网地址：example.com');
+        expect(exportedNames).to.not.include('官网镜像 | 套餐重置日：15号');
+
+        const exportClash = await httpRequest(
+            baseUrl,
+            `/s/${link.token}/ClashMeta`,
+        );
+        expect(exportClash.status).to.equal(200);
+        expect(exportClash.text).to.include('官网镜像 | 香港 01');
+        expect(exportClash.text).to.not.include('套餐重置日：15号');
+    });
 });

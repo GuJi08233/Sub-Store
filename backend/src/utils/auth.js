@@ -95,6 +95,7 @@ function normalizeAuthData(raw) {
                   selectionMode: normalizeSelectionMode(link?.selectionMode),
                   selectedNodes: normalizeNodeKeyList(link?.selectedNodes),
                   excludedNodes: normalizeNodeKeyList(link?.excludedNodes),
+                  excludeFilter: normalizeExcludeFilter(link?.excludeFilter),
               }))
             : [],
     };
@@ -647,6 +648,26 @@ function normalizeNodeKeyList(list) {
     return result;
 }
 
+function normalizeExcludeFilter(raw, { strict = false } = {}) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) {
+        return '';
+    }
+    try {
+        new RegExp(trimmed, 'i');
+    } catch (err) {
+        if (strict) {
+            throw makeHttpError(
+                400,
+                'INVALID_EXCLUDE_FILTER',
+                `排除规则正则表达式无效: ${err?.message ?? err}`,
+            );
+        }
+        return '';
+    }
+    return trimmed;
+}
+
 function validateLinkSource(sourceType, sourceName) {
     if (!VALID_LINK_SOURCE_TYPES.includes(sourceType)) {
         throw makeHttpError(400, 'INVALID_SOURCE_TYPE', '不支持的订阅源类型');
@@ -680,6 +701,7 @@ export function createCustomLink(
         selectionMode = 'all',
         selectedNodes = [],
         excludedNodes = [],
+        excludeFilter = '',
     } = {},
 ) {
     const auth = loadAuthData();
@@ -694,6 +716,9 @@ export function createCustomLink(
     });
     const normalizedSelected = normalizeNodeKeyList(selectedNodes);
     const normalizedExcluded = normalizeNodeKeyList(excludedNodes);
+    const normalizedExcludeFilter = normalizeExcludeFilter(excludeFilter, {
+        strict: true,
+    });
     const cleanName = String(name || '').trim() || (
         validatedSource.sourceType === 'all'
             ? '全部订阅聚合'
@@ -712,6 +737,7 @@ export function createCustomLink(
         selectionMode: normalizedMode,
         selectedNodes: normalizedSelected,
         excludedNodes: normalizedExcluded,
+        excludeFilter: normalizedExcludeFilter,
         enabled: true,
         expiresAt: normalizeExpiresAt(expiresAt),
         accessCount: 0,
@@ -768,6 +794,11 @@ export function updateCustomLink(userId, linkId, patch = {}) {
     }
     if (patch.excludedNodes !== undefined) {
         link.excludedNodes = normalizeNodeKeyList(patch.excludedNodes);
+    }
+    if (patch.excludeFilter !== undefined) {
+        link.excludeFilter = normalizeExcludeFilter(patch.excludeFilter, {
+            strict: true,
+        });
     }
     if (typeof patch.enabled === 'boolean') {
         link.enabled = patch.enabled;

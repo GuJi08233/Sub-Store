@@ -257,7 +257,11 @@ function createSubscription(req, res) {
         const sub = createSubscriptionItem(req.body);
         success(res, sub, 201);
     } catch (error) {
-        failed(res, error);
+        failed(
+            res,
+            error,
+            error?.type === 'RequestInvalidError' ? 400 : undefined,
+        );
     }
 }
 
@@ -295,6 +299,24 @@ function getSubscription(req, res) {
     }
 }
 
+function normalizeSubExcludeFilter(sub) {
+    if (!sub || typeof sub !== 'object' || sub.excludeFilter === undefined) {
+        return;
+    }
+    const trimmed = String(sub.excludeFilter || '').trim();
+    if (trimmed) {
+        try {
+            new RegExp(trimmed, 'i');
+        } catch (err) {
+            throw new RequestInvalidError(
+                'INVALID_EXCLUDE_FILTER',
+                `排除规则正则表达式无效: ${err?.message ?? err}`,
+            );
+        }
+    }
+    sub.excludeFilter = trimmed;
+}
+
 function updateSubscription(req, res) {
     let { name } = req.params;
     let sub = req.body;
@@ -307,8 +329,18 @@ function updateSubscription(req, res) {
             ...oldSub,
             ...sub,
         };
-        normalizeAgePublicKeyConfig(newSub);
-        normalizeEditorLanguageConfig(newSub);
+        try {
+            normalizeAgePublicKeyConfig(newSub);
+            normalizeEditorLanguageConfig(newSub);
+            normalizeSubExcludeFilter(newSub);
+        } catch (err) {
+            failed(
+                res,
+                err,
+                err?.type === 'RequestInvalidError' ? 400 : undefined,
+            );
+            return;
+        }
         $.info(`正在更新订阅： ${name}`);
         // allow users to update the subscription name
         if (name !== sub.name) {
@@ -392,11 +424,16 @@ function replaceSubscriptions(req, res) {
         allSubs.forEach((sub) => {
             normalizeAgePublicKeyConfig(sub);
             normalizeEditorLanguageConfig(sub);
+            normalizeSubExcludeFilter(sub);
         });
         $.write(allSubs, SUBS_KEY);
         success(res);
     } catch (error) {
-        failed(res, error);
+        failed(
+            res,
+            error,
+            error?.type === 'RequestInvalidError' ? 400 : undefined,
+        );
     }
 }
 
@@ -406,6 +443,7 @@ function createSubscriptionItem(rawSub) {
     };
     normalizeAgePublicKeyConfig(sub);
     normalizeEditorLanguageConfig(sub);
+    normalizeSubExcludeFilter(sub);
     delete sub.subscriptions;
     $.info(`正在创建订阅： ${sub.name}`);
     if (/\//.test(sub.name)) {
