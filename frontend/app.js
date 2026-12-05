@@ -939,24 +939,48 @@
     var entry = state.flows[subName];
     if (!entry) return '';
     if (entry.loading) {
-      return '<div class="flow-box"><span>正在获取流量信息…</span></div>';
+      return '<div class="flow-box flow-muted"><span>正在获取流量信息…</span></div>';
     }
     if (entry.unavailable || !entry.data) return '';
 
     var f = entry.data;
     var used = Number(f.usage && f.usage.upload ? f.usage.upload : 0) + Number(f.usage && f.usage.download ? f.usage.download : 0);
     var total = Number(f.total || 0);
-    var pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+    var isUnlimited = total >= 1e15;
+    var hasFiniteTotal = total > 0 && !isUnlimited;
+    var pct = hasFiniteTotal ? Math.min(100, Math.round((used / total) * 100)) : 0;
     var barCls = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : '';
-    var expireStr = f.expires ? '到期：' + formatDateOnly(f.expires) : f.remainingDays != null ? '距重置：' + f.remainingDays + ' 天' : '';
+
+    var expireStr = '';
+    var expireCls = '';
+    if (f.expires) {
+      var rawExp = Number(f.expires);
+      var expMs = rawExp < 1e12 ? rawExp * 1000 : rawExp;
+      var daysLeft = (expMs - Date.now()) / 86400000;
+      if (daysLeft <= 0) {
+        expireCls = ' expire-danger';
+        expireStr = '已过期 (' + formatDateOnly(f.expires) + ')';
+      } else {
+        if (daysLeft <= 7) expireCls = ' expire-warn';
+        expireStr = '到期：' + formatDateOnly(f.expires);
+      }
+    } else if (f.remainingDays != null) {
+      expireStr = '距重置：' + f.remainingDays + ' 天';
+    }
+
+    var flowLabel = hasFiniteTotal
+      ? '已用 ' + formatBytes(used) + ' / ' + formatBytes(total) + ' (' + pct + '%)'
+      : isUnlimited
+        ? '已用 ' + formatBytes(used) + ' · 无限流量'
+        : '已用 ' + formatBytes(used);
 
     return (
       '<div class="flow-box">' +
-        '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
-          '<span>' + (total > 0 ? '已用 ' + formatBytes(used) + ' / ' + formatBytes(total) + ' (' + pct + '%)' : '已用 ' + formatBytes(used)) + '</span>' +
-          (expireStr ? '<span>' + escapeHtml(expireStr) + '</span>' : '') +
+        '<div class="flow-row">' +
+          '<span>' + escapeHtml(flowLabel) + '</span>' +
+          (expireStr ? '<span class="flow-expire' + expireCls + '">' + escapeHtml(expireStr) + '</span>' : '') +
         '</div>' +
-        (total > 0
+        (hasFiniteTotal
           ? '<div class="flow-track"><div class="flow-fill ' + barCls + '" style="width:' + pct + '%"></div></div>'
           : '') +
       '</div>'
@@ -965,8 +989,12 @@
 
   function renderSubsView() {
     var poolMap = {};
+    var totalPoolNodes = 0;
+    var failedSubsCount = 0;
     (state.nodePool.subscriptions || []).forEach(function (s) {
       poolMap[s.name] = s;
+      totalPoolNodes += Number(s.nodeCount || 0);
+      if (s.status === 'error') failedSubsCount++;
     });
 
     var query = state.subsSearch.trim().toLowerCase();
@@ -975,6 +1003,7 @@
       return (
         String(s.displayName || '').toLowerCase().indexOf(query) !== -1 ||
         String(s.name || '').toLowerCase().indexOf(query) !== -1 ||
+        String(s.nodePrefix || '').toLowerCase().indexOf(query) !== -1 ||
         String(s.url || '').toLowerCase().indexOf(query) !== -1
       );
     });
@@ -983,7 +1012,7 @@
       '<div class="page-header">' +
         '<div>' +
           '<h1 class="page-title">订阅储备池</h1>' +
-          '<p class="page-desc">这里存放你的所有机场订阅和自建节点，原始节点名称完整保留，可在“统一出口”按需勾选。</p>' +
+          '<p class="page-desc">这里存放你的所有机场订阅和自建节点，可在“统一出口”中按需勾选出口节点。</p>' +
         '</div>' +
         '<div class="header-actions">' +
           '<button class="btn" type="button" data-action="refresh-all-nodes"' + (state.nodePool.loading ? ' disabled' : '') + '>' +
@@ -992,8 +1021,13 @@
           '<button class="btn btn-primary" type="button" data-action="open-add-sub">+ 添加订阅</button>' +
         '</div>' +
       '</div>' +
-      '<div class="card" style="padding:12px 14px;">' +
-        '<input id="subsSearchInput" class="input" type="search" placeholder="搜索订阅名称或链接…" value="' + escapeHtml(state.subsSearch) + '" />' +
+      '<div class="subs-toolbar">' +
+        '<input id="subsSearchInput" class="input subs-search-input" type="search" placeholder="搜索订阅名称、前缀或链接…" value="' + escapeHtml(state.subsSearch) + '" />' +
+        '<div class="subs-summary">' +
+          '<span class="badge badge-muted">共 ' + state.subs.length + ' 条订阅</span>' +
+          '<span class="badge badge-ok">在线 ' + totalPoolNodes + ' 节点</span>' +
+          (failedSubsCount > 0 ? '<span class="badge badge-err">异常 ' + failedSubsCount + ' 条</span>' : '') +
+        '</div>' +
       '</div>';
 
     if (list.length === 0) {
@@ -1012,46 +1046,50 @@
       var sub = list[i];
       var poolInfo = poolMap[sub.name];
       var isLocal = sub.source === 'local';
+      var friendlyName = sub.displayName || sub.name;
       var statusBadge = !poolInfo
-        ? '<span class="badge badge-muted">待拉取</span>'
+        ? '<span class="badge badge-muted sub-status-badge">待拉取</span>'
         : poolInfo.status === 'error'
-          ? '<span class="badge badge-err">拉取失败</span>'
-          : '<span class="badge badge-ok">' + poolInfo.nodeCount + ' 个节点</span>';
+          ? '<span class="badge badge-err sub-status-badge">拉取失败</span>'
+          : '<span class="badge badge-ok sub-status-badge">' + poolInfo.nodeCount + ' 节点</span>';
+      var firstUrl = (sub.url || '').split(/[\r\n]+/)[0] || '';
 
       html +=
         '<article class="sub-card">' +
           '<div class="sub-card-head">' +
-            '<div style="min-width:0;">' +
-              '<h3 class="sub-card-name">' + escapeHtml(sub.displayName || sub.name) + '</h3>' +
-              (sub.displayName && sub.displayName !== sub.name
-                ? '<div class="sub-card-slug mono">ID: ' + escapeHtml(sub.name) + '</div>'
-                : '') +
-            '</div>' +
-            '<div style="display:flex;gap:5px;flex-shrink:0;flex-wrap:wrap;">' +
-              '<span class="badge badge-muted">' + (isLocal ? '本地节点' : '远程订阅') + '</span>' +
-              (sub.nodePrefix ? '<span class="badge badge-muted" title="节点前缀">前缀：' + escapeHtml(sub.nodePrefix) + '</span>' : '') +
-              (sub.excludeFilter ? '<span class="badge badge-muted" title="排除正则：' + escapeHtml(sub.excludeFilter) + '">已配过滤</span>' : '') +
-              statusBadge +
-            '</div>' +
+            '<h3 class="sub-card-name" title="' + escapeHtml(friendlyName + ' (ID: ' + sub.name + ')') + '">' + escapeHtml(friendlyName) + '</h3>' +
+            statusBadge +
           '</div>' +
 
-          '<div class="sub-url-preview mono" title="' + escapeHtml(isLocal ? '本地节点内容' : sub.url || '') + '">' +
-            (isLocal
-              ? '本地节点（' + (sub.content ? sub.content.split(/\r?\n/).filter(Boolean).length : 0) + ' 行）'
-              : escapeHtml((sub.url || '').split(/[\r\n]+/)[0] || '未填写链接')) +
+          '<div class="sub-card-tags">' +
+            '<span class="meta-pill">' + (isLocal ? '本地节点' : '远程订阅') + '</span>' +
+            (sub.nodePrefix
+              ? '<span class="meta-pill meta-pill-prefix" title="节点前缀：' + escapeHtml(sub.nodePrefix) + '">前缀: ' + escapeHtml(sub.nodePrefix) + '</span>'
+              : '') +
+            (sub.excludeFilter
+              ? '<span class="meta-pill" title="排除正则：' + escapeHtml(sub.excludeFilter) + '">' +
+                (poolInfo && poolInfo.filteredOutCount > 0 ? '已滤 ' + poolInfo.filteredOutCount + ' 杂项' : '已配过滤') +
+                '</span>'
+              : '') +
           '</div>' +
+
+          (isLocal
+            ? '<div class="sub-url-preview mono">本地节点（' + (sub.content ? sub.content.split(/\r?\n/).filter(Boolean).length : 0) + ' 行）</div>'
+            : '<div class="sub-url-preview sub-url-copy mono" title="点击复制订阅链接：' + escapeHtml(firstUrl) + '" data-action="copy-text" data-copy="' + escapeHtml(firstUrl) + '" data-copy-msg="已复制订阅链接">' +
+                escapeHtml(firstUrl || '未填写链接') +
+              '</div>') +
 
           (poolInfo && poolInfo.status === 'error'
-            ? '<div style="font-size:12px;color:var(--danger);">错误：' + escapeHtml(poolInfo.error || '拉取失败') + '</div>'
+            ? '<div class="sub-card-err">拉取失败：' + escapeHtml(poolInfo.error || '未知错误') + '</div>'
             : '') +
 
           renderFlowHtml(sub.name) +
 
           '<div class="sub-card-actions">' +
             '<button class="btn btn-primary btn-sm" type="button" data-action="pick-sub-in-export" data-sub-name="' + escapeHtml(sub.name) + '">去出口勾选</button>' +
-            '<button class="btn btn-sm" type="button" data-action="preview-sub-nodes" data-sub-name="' + escapeHtml(sub.name) + '">预览节点</button>' +
+            '<button class="btn btn-sm" type="button" data-action="preview-sub-nodes" data-sub-name="' + escapeHtml(sub.name) + '">预览</button>' +
             '<button class="btn btn-sm" type="button" data-action="open-edit-sub" data-sub-name="' + escapeHtml(sub.name) + '">编辑</button>' +
-            '<button class="btn btn-sm btn-danger-outline" type="button" data-action="delete-sub" data-sub-name="' + escapeHtml(sub.name) + '">删除</button>' +
+            '<button class="btn btn-sm btn-danger-outline btn-push-right" type="button" data-action="delete-sub" data-sub-name="' + escapeHtml(sub.name) + '">删除</button>' +
           '</div>' +
         '</article>';
     }
