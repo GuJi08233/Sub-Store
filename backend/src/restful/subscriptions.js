@@ -260,7 +260,7 @@ function createSubscription(req, res) {
         failed(
             res,
             error,
-            error?.type === 'RequestInvalidError' ? 400 : undefined,
+            error?.code === 'INVALID_EXCLUDE_FILTER' ? 400 : undefined,
         );
     }
 }
@@ -337,7 +337,7 @@ function updateSubscription(req, res) {
             failed(
                 res,
                 err,
-                err?.type === 'RequestInvalidError' ? 400 : undefined,
+                err?.code === 'INVALID_EXCLUDE_FILTER' ? 400 : undefined,
             );
             return;
         }
@@ -432,7 +432,7 @@ function replaceSubscriptions(req, res) {
         failed(
             res,
             error,
-            error?.type === 'RequestInvalidError' ? 400 : undefined,
+            error?.code === 'INVALID_EXCLUDE_FILTER' ? 400 : undefined,
         );
     }
 }
