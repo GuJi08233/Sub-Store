@@ -40,6 +40,13 @@ import {
     renderLoginPage,
     renderSetupPage,
 } from '@/utils/auth-ui';
+import {
+    getSanitizedNotifyConfig,
+    loadNotifyConfig,
+    runUserSubscriptionAlertCheck,
+    sendTelegramMessage,
+    updateNotifyConfig,
+} from '@/utils/telegram-notify';
 
 function sendAuthError(res, err) {
     const status = err?.statusCode || 500;
@@ -551,6 +558,86 @@ export default function registerAuthRoutes($app) {
         try {
             const updated = rotateOwnSubKey(user.id);
             success(res, { user: updated });
+        } catch (err) {
+            sendAuthError(res, err);
+        }
+    });
+
+    // Per-user Telegram subscription expiry & traffic alert notifications
+    $app.route('/auth/api/notify')
+        .get((req, res) => {
+            res.set('Cache-Control', 'no-store');
+            const user = requireSession(req, res);
+            if (!user) return;
+            try {
+                success(res, getSanitizedNotifyConfig(user.id));
+            } catch (err) {
+                sendAuthError(res, err);
+            }
+        })
+        .put((req, res) => {
+            res.set('Cache-Control', 'no-store');
+            const user = requireSession(req, res);
+            if (!user) return;
+            try {
+                const updated = updateNotifyConfig(user.id, req.body || {});
+                success(res, updated);
+            } catch (err) {
+                sendAuthError(res, err);
+            }
+        });
+
+    $app.post('/auth/api/notify/test', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        const user = requireSession(req, res);
+        if (!user) return;
+        try {
+            const saved = loadNotifyConfig(user.id);
+            const body = req.body || {};
+            const botToken =
+                typeof body.botToken === 'string' && body.botToken.trim() !== ''
+                    ? body.botToken.trim()
+                    : saved.botToken;
+            const chatId =
+                body.chatId !== undefined
+                    ? String(body.chatId || '').trim()
+                    : saved.chatId;
+            const apiBaseUrl =
+                body.apiBaseUrl !== undefined &&
+                String(body.apiBaseUrl || '').trim() !== ''
+                    ? String(body.apiBaseUrl).trim()
+                    : saved.apiBaseUrl;
+            const proxy =
+                body.proxy !== undefined
+                    ? String(body.proxy || '').trim()
+                    : saved.proxy;
+
+            await sendTelegramMessage({
+                botToken,
+                chatId,
+                apiBaseUrl,
+                proxy,
+                text: `✅ Sub-Store Telegram 通知测试成功！\n账号：${
+                    user.displayName || user.username
+                }\n时间：${formatDateTime(new Date())}`,
+            });
+            success(res, { sent: true });
+        } catch (err) {
+            sendAuthError(res, err);
+        }
+    });
+
+    $app.post('/auth/api/notify/check', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        const user = requireSession(req, res);
+        if (!user) return;
+        try {
+            const result = await runUserSubscriptionAlertCheck(user.id, {
+                force: Boolean(req.body?.force),
+                bypassCache: true,
+                sendNotifications: true,
+            });
+            success(res, result);
         } catch (err) {
             sendAuthError(res, err);
         }

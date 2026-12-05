@@ -44,6 +44,7 @@ import {
 } from '@/utils/auth';
 import { injectFrontendAuthBootstrap } from '@/utils/auth-ui';
 import { runWithUserContext } from '@/utils/user-store';
+import { startTelegramAlertScheduler } from '@/utils/telegram-notify';
 import getFs from '@/runtime/fs';
 import getPath from '@/runtime/path';
 
@@ -390,6 +391,9 @@ export default function serve() {
                         startArtifactCronJobs(syncArtifactItem),
                     );
                 });
+            startTelegramAlertScheduler({
+                listActiveUsers: () => listUsers().filter((u) => !u.disabled),
+            });
         } else {
             startArtifactCronJobs(syncArtifactItem);
         }

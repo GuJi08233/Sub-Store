@@ -923,4 +923,171 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
             'SG-Node',
         ]);
     });
+
+    it('17. supports per-user Telegram notify config, test push, traffic/expiry alerts, cooldown, and auto-recovery', async function () {
+        const receivedMessages = [];
+        const tgServer = http.createServer((req, res) => {
+            let body = '';
+            req.on('data', (chunk) => {
+                body += chunk;
+            });
+            req.on('end', () => {
+                let parsed = null;
+                try {
+                    parsed = JSON.parse(body);
+                } catch {
+                    // ignore
+                }
+                receivedMessages.push({
+                    url: req.url,
+                    body: parsed,
+                });
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: true, result: { message_id: receivedMessages.length } }));
+            });
+        });
+
+        await new Promise((resolve) => tgServer.listen(0, '127.0.0.1', resolve));
+        const tgPort = tgServer.address().port;
+        const mockApiBase = `http://127.0.0.1:${tgPort}`;
+
+        try {
+            const initGet = await httpRequest(baseUrl, '/auth/api/notify', {
+                cookie: adminCookie,
+            });
+            expect(initGet.status).to.equal(200);
+            expect(initGet.json.data.enabled).to.equal(false);
+            expect(initGet.json.data.hasBotToken).to.equal(false);
+
+            const putCfg = await httpRequest(baseUrl, '/auth/api/notify', {
+                method: 'PUT',
+                cookie: adminCookie,
+                body: {
+                    enabled: true,
+                    botToken: '123456:TEST-BOT-TOKEN-ABC',
+                    chatId: '99887766',
+                    apiBaseUrl: mockApiBase,
+                    trafficThresholdPct: 85,
+                    expireWarningDays: 3,
+                    cooldownHours: 24,
+                },
+            });
+            expect(putCfg.status).to.equal(200);
+            expect(putCfg.json.data.hasBotToken).to.equal(true);
+            expect(putCfg.json.data.botToken).to.equal(undefined);
+            expect(putCfg.json.data.botTokenMasked).to.include('123456...');
+
+            // Omitting botToken preserves saved token
+            const putPartial = await httpRequest(baseUrl, '/auth/api/notify', {
+                method: 'PUT',
+                cookie: adminCookie,
+                body: {
+                    trafficThresholdPct: 80,
+                },
+            });
+            expect(putPartial.status).to.equal(200);
+            expect(putPartial.json.data.hasBotToken).to.equal(true);
+            expect(putPartial.json.data.trafficThresholdPct).to.equal(80);
+
+            const testPush = await httpRequest(baseUrl, '/auth/api/notify/test', {
+                method: 'POST',
+                cookie: adminCookie,
+                body: {},
+            });
+            expect(testPush.status).to.equal(200);
+            expect(receivedMessages).to.have.length(1);
+            expect(receivedMessages[0].url).to.equal('/bot123456:TEST-BOT-TOKEN-ABC/sendMessage');
+            expect(receivedMessages[0].body.chat_id).to.equal('99887766');
+            expect(receivedMessages[0].body.text).to.include('测试成功');
+
+            const twoDaysLaterSec = Math.floor((Date.now() + 2 * 86400000) / 1000);
+            const sixtyDaysLaterSec = Math.floor((Date.now() + 60 * 86400000) / 1000);
+
+            await httpRequest(baseUrl, '/api/subs', {
+                method: 'POST',
+                cookie: adminCookie,
+                body: {
+                    name: 'sub-alert-warn',
+                    displayName: '告警测试机场',
+                    source: 'local',
+                    content: 'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@warn.example.com:8388#WarnNode',
+                    subUserinfo: `upload=450; download=450; total=1000; expire=${twoDaysLaterSec}`,
+                },
+            });
+            await httpRequest(baseUrl, '/api/subs', {
+                method: 'POST',
+                cookie: adminCookie,
+                body: {
+                    name: 'sub-alert-ok',
+                    displayName: '健康测试机场',
+                    source: 'local',
+                    content: 'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@ok.example.com:8388#OkNode',
+                    subUserinfo: `upload=100; download=100; total=1000; expire=${sixtyDaysLaterSec}`,
+                },
+            });
+
+            const check1 = await httpRequest(baseUrl, '/auth/api/notify/check', {
+                method: 'POST',
+                cookie: adminCookie,
+                body: {},
+            });
+            expect(check1.status).to.equal(200);
+            expect(check1.json.data.alertsFound).to.equal(2);
+            expect(check1.json.data.alertsSent).to.equal(2);
+            expect(receivedMessages).to.have.length(2);
+            expect(receivedMessages[1].body.text).to.include('告警测试机场');
+            expect(receivedMessages[1].body.text).to.include('90.0%');
+            expect(receivedMessages[1].body.text).to.include('天');
+            expect(receivedMessages[1].body.text).to.not.include('健康测试机场');
+
+            // Cooldown suppresses duplicate alerts
+            const check2 = await httpRequest(baseUrl, '/auth/api/notify/check', {
+                method: 'POST',
+                cookie: adminCookie,
+                body: {},
+            });
+            expect(check2.status).to.equal(200);
+            expect(check2.json.data.alertsFound).to.equal(2);
+            expect(check2.json.data.alertsSent).to.equal(0);
+            expect(check2.json.data.skippedCooldown).to.equal(2);
+            expect(receivedMessages).to.have.length(2);
+
+            // Reset subscription to healthy -> clears alertHistory
+            await httpRequest(baseUrl, '/api/sub/sub-alert-warn', {
+                method: 'PATCH',
+                cookie: adminCookie,
+                body: {
+                    subUserinfo: `upload=50; download=50; total=1000; expire=${sixtyDaysLaterSec}`,
+                },
+            });
+            const checkHealthy = await httpRequest(baseUrl, '/auth/api/notify/check', {
+                method: 'POST',
+                cookie: adminCookie,
+                body: {},
+            });
+            expect(checkHealthy.status).to.equal(200);
+            expect(checkHealthy.json.data.alertsFound).to.equal(0);
+
+            // Exceed threshold again -> triggers fresh alert after recovery
+            await httpRequest(baseUrl, '/api/sub/sub-alert-warn', {
+                method: 'PATCH',
+                cookie: adminCookie,
+                body: {
+                    subUserinfo: `upload=500; download=450; total=1000; expire=${sixtyDaysLaterSec}`,
+                },
+            });
+            const checkRecoveredAlert = await httpRequest(baseUrl, '/auth/api/notify/check', {
+                method: 'POST',
+                cookie: adminCookie,
+                body: {},
+            });
+            expect(checkRecoveredAlert.status).to.equal(200);
+            expect(checkRecoveredAlert.json.data.alertsFound).to.equal(1);
+            expect(checkRecoveredAlert.json.data.alertsSent).to.equal(1);
+            expect(receivedMessages).to.have.length(3);
+            expect(receivedMessages[2].body.text).to.include('95.0%');
+        } finally {
+            await new Promise((resolve) => tgServer.close(resolve));
+        }
+    });
 });

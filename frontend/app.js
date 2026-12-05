@@ -52,6 +52,10 @@
 
     adminUsers: [],
     adminLoading: false,
+
+    notify: null,
+    notifyLoading: false,
+    notifyBusy: false,
   };
 
   var dom = {
@@ -435,6 +439,19 @@
     }
   }
 
+  async function loadNotifyConfig() {
+    state.notifyLoading = true;
+    if (state.view === 'account') renderCurrentView();
+    try {
+      state.notify = await apiFetch('/auth/api/notify');
+    } catch (err) {
+      showToast('加载通知配置失败：' + err.message, 'err');
+    } finally {
+      state.notifyLoading = false;
+      if (state.view === 'account') renderCurrentView();
+    }
+  }
+
   /* -------------------- Chrome & Navigation -------------------- */
 
   function updateShellChrome() {
@@ -473,6 +490,10 @@
     renderCurrentView();
     if (nextView === 'subs') {
       loadAllFlows();
+    } else if (nextView === 'account') {
+      if (!state.notify && !state.notifyLoading) {
+        loadNotifyConfig();
+      }
     } else if (nextView === 'admin') {
       loadAdminUsers();
     }
@@ -1028,6 +1049,16 @@
       '</section>' +
 
       '<section class="card">' +
+        '<div class="card-title-row">' +
+          '<h2 class="card-title">Telegram 订阅预警通知</h2>' +
+          '<span class="badge ' + (state.notify && state.notify.enabled ? 'badge-ok' : 'badge-muted') + '">' +
+            (state.notify && state.notify.enabled ? '已启用定时巡检' : '未启用') +
+          '</span>' +
+        '</div>' +
+        renderTelegramNotifyCardBody() +
+      '</section>' +
+
+      '<section class="card">' +
         '<div class="card-title-row"><h2 class="card-title">修改登录密码</h2></div>' +
         '<form id="passwordForm" style="max-width:420px;">' +
           '<div class="field"><label>当前密码</label><input class="input" type="password" name="currentPassword" required autocomplete="current-password" /></div>' +
@@ -1061,6 +1092,135 @@
     }
 
     dom.mainContent.innerHTML = html;
+  }
+
+  function renderTelegramNotifyCardBody() {
+    if (state.notifyLoading && !state.notify) {
+      return '<div class="loading-box" style="padding:18px;">正在加载通知配置…</div>';
+    }
+    var n = state.notify || {
+      enabled: false,
+      hasBotToken: false,
+      botTokenMasked: '',
+      chatId: '',
+      apiBaseUrl: 'https://api.telegram.org',
+      proxy: '',
+      trafficThresholdPct: 85,
+      expireWarningDays: 3,
+      alertOnFetchError: false,
+      checkIntervalMinutes: 360,
+      cooldownHours: 24,
+      lastCheckAt: null,
+      lastSummary: null,
+    };
+
+    var intervals = [
+      { value: 60, label: '每 1 小时' },
+      { value: 180, label: '每 3 小时' },
+      { value: 360, label: '每 6 小时（推荐）' },
+      { value: 720, label: '每 12 小时' },
+      { value: 1440, label: '每 24 小时' },
+    ];
+    var intervalOpts = intervals
+      .map(function (item) {
+        return '<option value="' + item.value + '"' + (Number(n.checkIntervalMinutes) === item.value ? ' selected' : '') + '>' + item.label + '</option>';
+      })
+      .join('');
+
+    var cooldowns = [
+      { value: 6, label: '6 小时' },
+      { value: 12, label: '12 小时' },
+      { value: 24, label: '24 小时（推荐）' },
+      { value: 72, label: '72 小时' },
+    ];
+    var cooldownOpts = cooldowns
+      .map(function (item) {
+        return '<option value="' + item.value + '"' + (Number(n.cooldownHours) === item.value ? ' selected' : '') + '>' + item.label + '</option>';
+      })
+      .join('');
+
+    var summaryHtml = '';
+    if (n.lastCheckAt) {
+      var sm = n.lastSummary || {};
+      summaryHtml =
+        '<div style="padding:10px 12px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--border);margin-bottom:14px;font-size:12.5px;">' +
+          '<div><strong>最近巡检：</strong>' + escapeHtml(formatTimestamp(n.lastCheckAt)) +
+            ' · 检查 ' + Number(sm.checkedSubs || 0) + ' 条订阅' +
+            ' · 触发 ' + Number(sm.alertsFound || 0) + ' 项预警' +
+            ' · 已推送 ' + Number(sm.alertsSent || 0) + ' 项' +
+            (sm.skippedCooldown ? '（冷却跳过 ' + sm.skippedCooldown + ' 项）' : '') +
+          '</div>' +
+          (sm.error ? '<div style="color:var(--danger);margin-top:4px;">上次发送失败：' + escapeHtml(sm.error) + '</div>' : '') +
+        '</div>';
+    }
+
+    return (
+      '<p class="field-hint" style="margin:0 0 12px;">后台会定期检查名下订阅的已用流量与到期时间，达到阈值后自动发送 Telegram 提醒（同类告警在冷却期内只发一次，续费或流量重置后自动恢复）。</p>' +
+      summaryHtml +
+      '<form id="telegramNotifyForm">' +
+        '<div class="field" style="display:flex;align-items:center;gap:8px;">' +
+          '<input type="checkbox" id="tgEnabledChk" name="enabled" style="width:16px;height:16px;"' + (n.enabled ? ' checked' : '') + ' />' +
+          '<label for="tgEnabledChk" style="margin:0;font-weight:600;">启用后台定时巡检与 Telegram 预警</label>' +
+        '</div>' +
+        '<div class="form-grid-2">' +
+          '<div class="field">' +
+            '<label>Bot Token' + (n.hasBotToken ? ' <span class="badge badge-ok">已保存 ' + escapeHtml(n.botTokenMasked) + '</span>' : '') + '</label>' +
+            '<div style="display:flex;gap:6px;">' +
+              '<input class="input mono" type="password" name="botToken" placeholder="' + (n.hasBotToken ? '留空保持当前已保存的 Token' : '从 @BotFather 获取，如 123456:ABC...') + '" autocomplete="off" />' +
+              (n.hasBotToken ? '<button class="btn btn-sm btn-danger-outline" type="button" data-action="clear-tg-token"' + (state.notifyBusy ? ' disabled' : '') + '>清除</button>' : '') +
+            '</div>' +
+          '</div>' +
+          '<div class="field">' +
+            '<label>Chat ID</label>' +
+            '<input class="input mono" name="chatId" placeholder="你的用户 ID 或群组 ID（如 123456789 / -100...）" value="' + escapeHtml(n.chatId || '') + '" />' +
+          '</div>' +
+        '</div>' +
+        '<div class="form-grid-2">' +
+          '<div class="field">' +
+            '<label>流量预警阈值（%）</label>' +
+            '<input class="input" type="number" name="trafficThresholdPct" min="0" max="100" value="' + Number(n.trafficThresholdPct ?? 85) + '" />' +
+            '<div class="field-hint">已用流量达到该百分比时预警；填 0 关闭流量预警</div>' +
+          '</div>' +
+          '<div class="field">' +
+            '<label>到期提前提醒（天）</label>' +
+            '<input class="input" type="number" name="expireWarningDays" min="0" max="365" value="' + Number(n.expireWarningDays ?? 3) + '" />' +
+            '<div class="field-hint">距离到期剩余天数小于等于该值时提醒；填 0 关闭</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="form-grid-2">' +
+          '<div class="field">' +
+            '<label>巡检周期</label>' +
+            '<select class="select" name="checkIntervalMinutes">' + intervalOpts + '</select>' +
+          '</div>' +
+          '<div class="field">' +
+            '<label>同类告警冷却时间</label>' +
+            '<select class="select" name="cooldownHours">' + cooldownOpts + '</select>' +
+          '</div>' +
+        '</div>' +
+        '<div class="field" style="display:flex;align-items:center;gap:8px;">' +
+          '<input type="checkbox" id="tgFetchErrChk" name="alertOnFetchError" style="width:16px;height:16px;"' + (n.alertOnFetchError ? ' checked' : '') + ' />' +
+          '<label for="tgFetchErrChk" style="margin:0;font-weight:500;">远程订阅流量拉取异常时也发送提醒</label>' +
+        '</div>' +
+        '<details class="advanced-box">' +
+          '<summary>高级设置（反代 API 地址 / 代理）</summary>' +
+          '<div class="form-grid-2">' +
+            '<div class="field">' +
+              '<label>Telegram API 地址</label>' +
+              '<input class="input mono" name="apiBaseUrl" placeholder="https://api.telegram.org" value="' + escapeHtml(n.apiBaseUrl || 'https://api.telegram.org') + '" />' +
+            '</div>' +
+            '<div class="field">' +
+              '<label>代理地址（可选，若服务器直连不通 TG）</label>' +
+              '<input class="input mono" name="proxy" placeholder="http://127.0.0.1:7890 或 socks5://..." value="' + escapeHtml(n.proxy || '') + '" />' +
+            '</div>' +
+          '</div>' +
+        '</details>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;">' +
+          '<button class="btn btn-primary" type="submit"' + (state.notifyBusy ? ' disabled' : '') + '>保存通知配置</button>' +
+          '<button class="btn" type="button" data-action="test-telegram-notify"' + (state.notifyBusy ? ' disabled' : '') + '>发送测试消息</button>' +
+          '<button class="btn" type="button" data-action="run-notify-check"' + (state.notifyBusy ? ' disabled' : '') + '>立即巡检一次</button>' +
+        '</div>' +
+      '</form>'
+    );
   }
 
   /* -------------------- Admin View -------------------- */
@@ -1749,6 +1909,79 @@
       return;
     }
 
+    if (action === 'clear-tg-token') {
+      if (!window.confirm('确定清除已保存的 Telegram Bot Token 吗？')) return;
+      state.notifyBusy = true;
+      renderCurrentView();
+      try {
+        state.notify = await apiFetch('/auth/api/notify', {
+          method: 'PUT',
+          body: { clearBotToken: true },
+        });
+        showToast('已清除 Bot Token', 'ok');
+      } catch (err) {
+        showToast('操作失败：' + err.message, 'err');
+      } finally {
+        state.notifyBusy = false;
+        renderCurrentView();
+      }
+      return;
+    }
+
+    if (action === 'test-telegram-notify') {
+      var tgForm = document.getElementById('telegramNotifyForm');
+      var payload = {};
+      if (tgForm) {
+        var tfd = new FormData(tgForm);
+        var tok = String(tfd.get('botToken') || '').trim();
+        if (tok) payload.botToken = tok;
+        payload.chatId = String(tfd.get('chatId') || '').trim();
+        payload.apiBaseUrl = String(tfd.get('apiBaseUrl') || '').trim();
+        payload.proxy = String(tfd.get('proxy') || '').trim();
+      }
+      state.notifyBusy = true;
+      renderCurrentView();
+      try {
+        await apiFetch('/auth/api/notify/test', {
+          method: 'POST',
+          body: payload,
+        });
+        showToast('测试消息已发送，请查收 Telegram', 'ok');
+      } catch (err) {
+        showToast('发送失败：' + err.message, 'err');
+      } finally {
+        state.notifyBusy = false;
+        renderCurrentView();
+      }
+      return;
+    }
+
+    if (action === 'run-notify-check') {
+      state.notifyBusy = true;
+      renderCurrentView();
+      try {
+        var chk = await apiFetch('/auth/api/notify/check', {
+          method: 'POST',
+          body: { force: false },
+        });
+        await loadNotifyConfig();
+        if (chk.sendError) {
+          showToast('巡检完成（触发 ' + chk.alertsFound + ' 项预警），但推送失败：' + chk.sendError, 'err');
+        } else {
+          showToast(
+            '巡检完成：检查 ' + chk.checkedSubs + ' 条订阅，触发 ' + chk.alertsFound + ' 项预警，已推送 ' + chk.alertsSent + ' 项',
+            'ok',
+          );
+        }
+      } catch (err) {
+        showToast('巡检失败：' + err.message, 'err');
+      } finally {
+        state.notifyBusy = false;
+        renderCurrentView();
+      }
+      return;
+    }
+
     if (action === 'reload-admin-users') {
       loadAdminUsers();
       return;
@@ -2011,6 +2244,41 @@
         }
       } catch (err) {
         showToast('保存订阅失败：' + err.message, 'err');
+      }
+      return;
+    }
+
+    if (form.id === 'telegramNotifyForm') {
+      e.preventDefault();
+      var nfd = new FormData(form);
+      var notifyPayload = {
+        enabled: Boolean(nfd.get('enabled')),
+        chatId: String(nfd.get('chatId') || '').trim(),
+        trafficThresholdPct: Number(nfd.get('trafficThresholdPct') || 0),
+        expireWarningDays: Number(nfd.get('expireWarningDays') || 0),
+        checkIntervalMinutes: Number(nfd.get('checkIntervalMinutes') || 360),
+        cooldownHours: Number(nfd.get('cooldownHours') || 24),
+        alertOnFetchError: Boolean(nfd.get('alertOnFetchError')),
+        apiBaseUrl: String(nfd.get('apiBaseUrl') || '').trim(),
+        proxy: String(nfd.get('proxy') || '').trim(),
+      };
+      var rawToken = String(nfd.get('botToken') || '').trim();
+      if (rawToken) {
+        notifyPayload.botToken = rawToken;
+      }
+      state.notifyBusy = true;
+      renderCurrentView();
+      try {
+        state.notify = await apiFetch('/auth/api/notify', {
+          method: 'PUT',
+          body: notifyPayload,
+        });
+        showToast('Telegram 预警配置已保存', 'ok');
+      } catch (err) {
+        showToast('保存失败：' + err.message, 'err');
+      } finally {
+        state.notifyBusy = false;
+        renderCurrentView();
       }
       return;
     }
