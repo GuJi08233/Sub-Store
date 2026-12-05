@@ -525,4 +525,313 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
         );
         expect(deletedUserDownload.status).to.equal(404);
     });
+
+    it('11. lists node pool with disambiguated keys and isolates per-subscription errors', async function () {
+        const subA = await httpRequest(baseUrl, '/api/subs', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: 'pool-a',
+                displayName: '储备池A',
+                source: 'local',
+                content: [
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@a1.example.com:8388#HK-Original-01',
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@a2.example.com:8388#HK-Original-01',
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@a3.example.com:8388#JP-Tokyo',
+                ].join('\n'),
+            },
+        });
+        expect(subA.status).to.equal(201);
+
+        const subB = await httpRequest(baseUrl, '/api/subs', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: 'pool-b',
+                displayName: '储备池B',
+                source: 'local',
+                content:
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@b1.example.com:8388#SG-Node',
+            },
+        });
+        expect(subB.status).to.equal(201);
+
+        const subBroken = await httpRequest(baseUrl, '/api/subs', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: 'pool-broken',
+                displayName: '异常订阅',
+                source: 'remote',
+                url: 'http://127.0.0.1:1/unreachable-sub',
+            },
+        });
+        expect(subBroken.status).to.equal(201);
+
+        const poolRes = await httpRequest(baseUrl, '/auth/api/nodes', {
+            cookie: adminCookie,
+        });
+        expect(poolRes.status).to.equal(200);
+        const subs = poolRes.json.data.subscriptions;
+        const poolAGroup = subs.find((s) => s.name === 'pool-a');
+        const poolBGroup = subs.find((s) => s.name === 'pool-b');
+        const brokenGroup = subs.find((s) => s.name === 'pool-broken');
+
+        expect(poolAGroup.status).to.equal('ok');
+        expect(poolAGroup.nodes.map((n) => n.key)).to.deep.equal([
+            'pool-a::HK-Original-01',
+            'pool-a::HK-Original-01#2',
+            'pool-a::JP-Tokyo',
+        ]);
+        expect(poolAGroup.nodes.map((n) => n.name)).to.deep.equal([
+            'HK-Original-01',
+            'HK-Original-01',
+            'JP-Tokyo',
+        ]);
+
+        expect(poolBGroup.status).to.equal('ok');
+        expect(poolBGroup.nodes.map((n) => n.key)).to.deep.equal([
+            'pool-b::SG-Node',
+        ]);
+
+        expect(brokenGroup.status).to.equal('error');
+        expect(brokenGroup.nodeCount).to.equal(0);
+    });
+
+    it('12. exports only checked nodes when selectionMode is selected and updates immediately on PATCH', async function () {
+        const createRes = await httpRequest(baseUrl, '/auth/api/links', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: '自选统一出口',
+                sourceType: 'all',
+                selectionMode: 'selected',
+                selectedNodes: [],
+            },
+        });
+        expect(createRes.status).to.equal(201);
+        const link = createRes.json.data;
+
+        // Empty selection returns empty list
+        const emptyJson = await httpRequest(baseUrl, `/s/${link.token}/JSON`);
+        expect(emptyJson.status).to.equal(200);
+        expect(JSON.parse(emptyJson.text)).to.deep.equal([]);
+
+        const emptyClash = await httpRequest(
+            baseUrl,
+            `/s/${link.token}/ClashMeta`,
+        );
+        expect(emptyClash.status).to.equal(200);
+
+        // Select two specific nodes across pool-a and pool-b (including duplicate #2)
+        const patchRes = await httpRequest(
+            baseUrl,
+            `/auth/api/links/${link.id}`,
+            {
+                method: 'PATCH',
+                cookie: adminCookie,
+                body: {
+                    selectionMode: 'selected',
+                    selectedNodes: [
+                        'pool-a::HK-Original-01#2',
+                        'pool-b::SG-Node',
+                    ],
+                },
+            },
+        );
+        expect(patchRes.status).to.equal(200);
+
+        const selectedJson = await httpRequest(
+            baseUrl,
+            `/s/${link.token}/JSON`,
+        );
+        expect(selectedJson.status).to.equal(200);
+        const parsed = JSON.parse(selectedJson.text);
+        expect(parsed.map((n) => n.name)).to.deep.equal([
+            'HK-Original-01',
+            'SG-Node',
+        ]);
+        expect(parsed.map((n) => n.server)).to.deep.equal([
+            'a2.example.com',
+            'b1.example.com',
+        ]);
+
+        const selectedClash = await httpRequest(
+            baseUrl,
+            `/s/${link.token}/ClashMeta`,
+        );
+        expect(selectedClash.status).to.equal(200);
+        expect(selectedClash.text).to.include('HK-Original-01');
+        expect(selectedClash.text).to.include('SG-Node');
+        expect(selectedClash.text).to.not.include('JP-Tokyo');
+    });
+
+    it('13. exports all minus excludedNodes in all mode and auto-includes new subs', async function () {
+        const createRes = await httpRequest(baseUrl, '/auth/api/links', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: '全量排除出口',
+                sourceType: 'all',
+                selectionMode: 'all',
+                excludedNodes: [
+                    'admin-sub::AdminNode',
+                    'pool-a::HK-Original-01',
+                    'pool-a::HK-Original-01#2',
+                ],
+            },
+        });
+        expect(createRes.status).to.equal(201);
+        const link = createRes.json.data;
+
+        const firstExport = await httpRequest(baseUrl, `/s/${link.token}/JSON`);
+        expect(firstExport.status).to.equal(200);
+        expect(JSON.parse(firstExport.text).map((n) => n.name)).to.deep.equal([
+            'JP-Tokyo',
+            'SG-Node',
+        ]);
+
+        const subC = await httpRequest(baseUrl, '/api/subs', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: 'pool-c',
+                displayName: '储备池C',
+                source: 'local',
+                content:
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@c1.example.com:8388#US-West',
+            },
+        });
+        expect(subC.status).to.equal(201);
+
+        const secondExport = await httpRequest(
+            baseUrl,
+            `/s/${link.token}/JSON`,
+        );
+        expect(secondExport.status).to.equal(200);
+        expect(JSON.parse(secondExport.text).map((n) => n.name)).to.deep.equal([
+            'JP-Tokyo',
+            'SG-Node',
+            'US-West',
+        ]);
+    });
+
+    it('14. migrates selectedNodes and excludedNodes prefixes when renaming a subscription', async function () {
+        const createRes = await httpRequest(baseUrl, '/auth/api/links', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: '改名迁移测试出口',
+                sourceType: 'all',
+                selectionMode: 'selected',
+                selectedNodes: ['pool-b::SG-Node'],
+            },
+        });
+        expect(createRes.status).to.equal(201);
+        const link = createRes.json.data;
+
+        const renameRes = await httpRequest(baseUrl, '/api/sub/pool-b', {
+            method: 'PATCH',
+            cookie: adminCookie,
+            body: {
+                name: 'pool-b-renamed',
+                displayName: '储备池B重命名',
+            },
+        });
+        expect(renameRes.status).to.equal(200);
+
+        const afterRenameExport = await httpRequest(
+            baseUrl,
+            `/s/${link.token}/JSON`,
+        );
+        expect(afterRenameExport.status).to.equal(200);
+        expect(
+            JSON.parse(afterRenameExport.text).map((n) => n.name),
+        ).to.deep.equal(['SG-Node']);
+
+        const linksRes = await httpRequest(baseUrl, '/auth/api/links', {
+            cookie: adminCookie,
+        });
+        const updatedLink = linksRes.json.data.find((l) => l.id === link.id);
+        expect(updatedLink.selectedNodes).to.deep.equal([
+            'pool-b-renamed::SG-Node',
+        ]);
+    });
+
+    it('15. serves real native frontend with auth JSON only (no legacy Shadow DOM widget)', async function () {
+        const realFrontendDir = path.resolve(backendPath, '../frontend');
+        const nativePort = await getFreePort();
+        const nativeUrl = `http://127.0.0.1:${nativePort}`;
+        const nativeChild = spawn(process.execPath, [bundlePath], {
+            cwd: backendPath,
+            env: {
+                ...process.env,
+                SUB_STORE_AUTH_ENABLED: 'true',
+                SUB_STORE_BACKEND_MERGE: 'true',
+                SUB_STORE_FRONTEND_BACKEND_PATH: '/',
+                SUB_STORE_BACKEND_API_HOST: '127.0.0.1',
+                SUB_STORE_BACKEND_API_PORT: `${nativePort}`,
+                SUB_STORE_DATA_BASE_PATH: dataDir,
+                SUB_STORE_FRONTEND_PATH: realFrontendDir,
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+
+        try {
+            const deadline = Date.now() + 15000;
+            let ready = false;
+            while (Date.now() < deadline && !ready) {
+                try {
+                    const statusRes = await httpRequest(
+                        nativeUrl,
+                        '/auth/api/status',
+                    );
+                    if (statusRes.status === 200) {
+                        ready = true;
+                        break;
+                    }
+                } catch {
+                    // wait for startup
+                }
+                await new Promise((r) => setTimeout(r, 150));
+            }
+            expect(ready, 'native frontend server failed to start').to.equal(
+                true,
+            );
+
+            const loginRes = await httpRequest(nativeUrl, '/auth/api/login', {
+                method: 'POST',
+                body: {
+                    username: 'admin',
+                    password: 'AdminPassword123',
+                },
+            });
+            expect(loginRes.status).to.equal(200);
+            const nativeCookie = loginRes.cookie;
+
+            const indexRes = await httpRequest(nativeUrl, '/', {
+                cookie: nativeCookie,
+            });
+            expect(indexRes.status).to.equal(200);
+            expect(indexRes.text).to.include('data-sub-store-console="native"');
+            expect(indexRes.text).to.include('window.__SUB_STORE_AUTH__');
+            expect(indexRes.text).to.not.include('sub-store-auth-widget');
+            expect(indexRes.text).to.not.include('__ss_auth_uid');
+
+            const cssRes = await httpRequest(nativeUrl, '/styles.css');
+            expect(cssRes.status).to.equal(200);
+            expect(cssRes.headers.get('content-type')).to.include('text/css');
+
+            const jsRes = await httpRequest(nativeUrl, '/app.js');
+            expect(jsRes.status).to.equal(200);
+            expect(jsRes.text).to.include('/auth/api/nodes');
+        } finally {
+            if (nativeChild && nativeChild.exitCode === null) {
+                nativeChild.kill();
+                await new Promise((resolve) =>
+                    nativeChild.once('exit', resolve),
+                );
+            }
+        }
+    });
 });

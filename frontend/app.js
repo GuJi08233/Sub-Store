@@ -1,0 +1,2083 @@
+(function () {
+  'use strict';
+
+  var CLIENT_CHIPS = [
+    { label: '自动识别', target: '' },
+    { label: 'Clash / Mihomo', target: 'ClashMeta' },
+    { label: 'sing-box', target: 'sing-box' },
+    { label: 'Shadowrocket', target: 'Shadowrocket' },
+    { label: 'Surge', target: 'Surge' },
+    { label: 'Loon', target: 'Loon' },
+    { label: 'URI', target: 'URI' },
+  ];
+
+  var VIEW_TITLES = {
+    export: '统一出口',
+    subs: '订阅储备池',
+    account: '账户与安全',
+    admin: '用户管理',
+  };
+
+  var state = {
+    user: window.__SUB_STORE_AUTH__ || null,
+    view: 'export',
+    theme: localStorage.getItem('sub_store_theme') || 'auto',
+
+    subs: [],
+    subsSearch: '',
+    flows: {},
+
+    links: [],
+    activeExportId: null,
+    draft: null, // { linkId, selectionMode, selectedNodes: Set, excludedNodes: Set }
+    savingExport: false,
+
+    nodePool: {
+      loading: false,
+      fetchedAt: null,
+      totalNodes: 0,
+      subscriptions: [],
+      error: null,
+    },
+
+    picker: {
+      search: '',
+      subFilter: '__all__',
+      protoFilter: '__all__',
+      checkedFilter: 'all', // 'all' | 'checked' | 'unchecked'
+      groupMode: 'grouped', // 'grouped' | 'flat'
+      collapsedSubs: {},
+      refreshingSubs: {},
+    },
+
+    adminUsers: [],
+    adminLoading: false,
+  };
+
+  var dom = {
+    sidebar: document.getElementById('sidebar'),
+    sidebarBackdrop: document.getElementById('sidebarBackdrop'),
+    sidebarCloseBtn: document.getElementById('sidebarCloseBtn'),
+    mobileMenuBtn: document.getElementById('mobileMenuBtn'),
+    mobileViewTitle: document.getElementById('mobileViewTitle'),
+    mobileUserPill: document.getElementById('mobileUserPill'),
+    navList: document.getElementById('navList'),
+    navExportCount: document.getElementById('navExportCount'),
+    navSubsCount: document.getElementById('navSubsCount'),
+    navAdminBtn: document.getElementById('navAdminBtn'),
+    themeToggleBtn: document.getElementById('themeToggleBtn'),
+    themeIcon: document.getElementById('themeIcon'),
+    themeLabel: document.getElementById('themeLabel'),
+    userAvatar: document.getElementById('userAvatar'),
+    sidebarUserName: document.getElementById('sidebarUserName'),
+    sidebarRoleBadge: document.getElementById('sidebarRoleBadge'),
+    sidebarUsername: document.getElementById('sidebarUsername'),
+    logoutBtn: document.getElementById('logoutBtn'),
+    mainContent: document.getElementById('mainContent'),
+    modalRoot: document.getElementById('modalRoot'),
+    toastStack: document.getElementById('toastStack'),
+  };
+
+  /* -------------------- Utilities -------------------- */
+
+  function escapeHtml(val) {
+    return String(val == null ? '' : val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function showToast(msg, type) {
+    var el = document.createElement('div');
+    el.className = 'toast ' + (type || 'info');
+    el.textContent = msg;
+    dom.toastStack.appendChild(el);
+    setTimeout(function () {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, 3200);
+  }
+
+  async function copyText(text, successMsg) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      showToast(successMsg || '已复制到剪贴板', 'ok');
+    } catch (e) {
+      showToast('复制失败，请手动选中复制', 'err');
+    }
+  }
+
+  async function apiFetch(url, options) {
+    var opts = Object.assign({ credentials: 'same-origin', cache: 'no-store' }, options || {});
+    opts.headers = Object.assign({}, opts.headers || {});
+    if (opts.body !== undefined && typeof opts.body !== 'string') {
+      opts.body = JSON.stringify(opts.body);
+      if (!opts.headers['Content-Type']) {
+        opts.headers['Content-Type'] = 'application/json';
+      }
+    }
+
+    var res = await fetch(url, opts);
+    if (res.status === 401) {
+      location.replace('/auth/login?redirect=' + encodeURIComponent(location.pathname + location.search));
+      throw new Error('登录已失效，正在跳转登录页');
+    }
+
+    var text = await res.text();
+    var json = null;
+    try {
+      json = JSON.parse(text);
+    } catch (e) {
+      // ignore non-json
+    }
+
+    if (!res.ok || (json && json.status === 'failed')) {
+      var errMsg =
+        (json && json.error && (json.error.message || json.error.code)) ||
+        (json && json.message) ||
+        '请求失败 (' + res.status + ')';
+      throw new Error(errMsg);
+    }
+
+    return json && json.data !== undefined ? json.data : json;
+  }
+
+  function formatBytes(bytes) {
+    var n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return '0 B';
+    var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    var idx = 0;
+    while (n >= 1024 && idx < units.length - 1) {
+      n /= 1024;
+      idx++;
+    }
+    return (idx === 0 ? n.toFixed(0) : n.toFixed(2)) + ' ' + units[idx];
+  }
+
+  function formatTimestamp(ts) {
+    if (!ts) return '-';
+    var n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return '-';
+    if (n < 1e12) n *= 1000;
+    return new Date(n).toLocaleString('zh-CN', { hour12: false });
+  }
+
+  function formatDateOnly(ts) {
+    if (!ts) return '';
+    var n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    if (n < 1e12) n *= 1000;
+    return new Date(n).toLocaleDateString('zh-CN');
+  }
+
+  function generateSubSlug(displayName) {
+    var ascii = String(displayName || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 20);
+    var suffix = Date.now().toString(36).slice(-4) + Math.random().toString(36).slice(2, 5);
+    return (ascii ? ascii + '-' : 'sub-') + suffix;
+  }
+
+  function getExportLinks() {
+    return state.links.filter(function (l) {
+      return l.sourceType === 'all';
+    });
+  }
+
+  function getLegacyLinks() {
+    return state.links.filter(function (l) {
+      return l.sourceType !== 'all';
+    });
+  }
+
+  function getActiveExportLink() {
+    var exports = getExportLinks();
+    if (!exports.length) return null;
+    var found = exports.find(function (l) {
+      return l.id === state.activeExportId;
+    });
+    return found || exports[0];
+  }
+
+  function initDraftForLink(link) {
+    if (!link) {
+      state.draft = null;
+      return;
+    }
+    state.activeExportId = link.id;
+    state.draft = {
+      linkId: link.id,
+      selectionMode: link.selectionMode === 'selected' ? 'selected' : 'all',
+      selectedNodes: new Set(Array.isArray(link.selectedNodes) ? link.selectedNodes : []),
+      excludedNodes: new Set(Array.isArray(link.excludedNodes) ? link.excludedNodes : []),
+    };
+  }
+
+  function setsEqual(setA, arrB) {
+    var setB = new Set(Array.isArray(arrB) ? arrB : []);
+    if (setA.size !== setB.size) return false;
+    var same = true;
+    setA.forEach(function (v) {
+      if (!setB.has(v)) same = false;
+    });
+    return same;
+  }
+
+  function isExportDirty() {
+    var link = getActiveExportLink();
+    if (!link || !state.draft || state.draft.linkId !== link.id) return false;
+    var savedMode = link.selectionMode === 'selected' ? 'selected' : 'all';
+    if (state.draft.selectionMode !== savedMode) return true;
+    if (!setsEqual(state.draft.selectedNodes, link.selectedNodes)) return true;
+    if (!setsEqual(state.draft.excludedNodes, link.excludedNodes)) return true;
+    return false;
+  }
+
+  function isNodeChecked(nodeKey) {
+    if (!state.draft) return false;
+    if (state.draft.selectionMode === 'selected') {
+      return state.draft.selectedNodes.has(nodeKey);
+    }
+    return !state.draft.excludedNodes.has(nodeKey);
+  }
+
+  function setNodeChecked(nodeKey, checked) {
+    if (!state.draft) return;
+    if (state.draft.selectionMode === 'selected') {
+      if (checked) state.draft.selectedNodes.add(nodeKey);
+      else state.draft.selectedNodes.delete(nodeKey);
+    } else {
+      if (checked) state.draft.excludedNodes.delete(nodeKey);
+      else state.draft.excludedNodes.add(nodeKey);
+    }
+  }
+
+  function countLoadedSelectedNodes() {
+    var subs = state.nodePool.subscriptions || [];
+    var total = 0;
+    var selected = 0;
+    for (var i = 0; i < subs.length; i++) {
+      var nodes = subs[i].nodes || [];
+      for (var j = 0; j < nodes.length; j++) {
+        total++;
+        if (isNodeChecked(nodes[j].key)) selected++;
+      }
+    }
+    return { selected: selected, total: total };
+  }
+
+  function applyTheme(theme) {
+    state.theme = theme;
+    localStorage.setItem('sub_store_theme', theme);
+    if (theme === 'dark' || theme === 'light') {
+      document.documentElement.setAttribute('data-theme', theme);
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+    }
+    var map = {
+      auto: { icon: '◐', label: '主题：自动' },
+      light: { icon: '☀', label: '主题：浅色' },
+      dark: { icon: '☾', label: '主题：深色' },
+    };
+    var cfg = map[theme] || map.auto;
+    dom.themeIcon.textContent = cfg.icon;
+    dom.themeLabel.textContent = cfg.label;
+  }
+
+  function closeSidebarMobile() {
+    dom.sidebar.classList.remove('open');
+    dom.sidebarBackdrop.classList.add('hidden');
+  }
+
+  function openSidebarMobile() {
+    dom.sidebar.classList.add('open');
+    dom.sidebarBackdrop.classList.remove('hidden');
+  }
+
+  /* -------------------- Data Loading -------------------- */
+
+  async function loadCoreData() {
+    var results = await Promise.all([
+      apiFetch('/auth/api/me'),
+      apiFetch('/api/subs'),
+      apiFetch('/auth/api/links'),
+    ]);
+    var meData = results[0];
+    var subsData = results[1];
+    var linksData = results[2];
+
+    if (meData && meData.user) {
+      state.user = Object.assign({}, meData.user, {
+        displayName: meData.user.displayName || meData.user.username,
+      });
+    }
+    state.subs = Array.isArray(subsData) ? subsData : [];
+    state.links = Array.isArray(linksData) ? linksData : [];
+
+    var active = getActiveExportLink();
+    if (!active) {
+      state.activeExportId = null;
+      state.draft = null;
+    } else if (!state.draft || state.draft.linkId !== active.id || !isExportDirty()) {
+      initDraftForLink(active);
+    }
+
+    updateShellChrome();
+  }
+
+  async function loadNodePool(opts) {
+    var refresh = Boolean(opts && opts.refresh);
+    var subName = opts && opts.subName ? String(opts.subName) : '';
+
+    if (subName) {
+      state.picker.refreshingSubs[subName] = true;
+    } else {
+      state.nodePool.loading = true;
+      state.nodePool.error = null;
+    }
+    renderCurrentView();
+
+    try {
+      var qs = [];
+      if (refresh) qs.push('refresh=1');
+      if (subName) qs.push('sub=' + encodeURIComponent(subName));
+      var url = '/auth/api/nodes' + (qs.length ? '?' + qs.join('&') : '');
+      var data = await apiFetch(url);
+
+      if (subName) {
+        var incoming = (data.subscriptions && data.subscriptions[0]) || null;
+        if (incoming) {
+          var existingList = state.nodePool.subscriptions.slice();
+          var idx = existingList.findIndex(function (s) {
+            return s.name === subName;
+          });
+          if (idx >= 0) existingList[idx] = incoming;
+          else existingList.push(incoming);
+          state.nodePool.subscriptions = existingList;
+          state.nodePool.totalNodes = existingList.reduce(function (sum, s) {
+            return sum + (s.nodeCount || 0);
+          }, 0);
+          state.nodePool.fetchedAt = data.fetchedAt || Date.now();
+        }
+      } else {
+        state.nodePool.subscriptions = Array.isArray(data.subscriptions) ? data.subscriptions : [];
+        state.nodePool.totalNodes = Number(data.totalNodes || 0);
+        state.nodePool.fetchedAt = data.fetchedAt || Date.now();
+      }
+      return data;
+    } catch (err) {
+      if (!subName) {
+        state.nodePool.error = err.message || '加载节点失败';
+      }
+      showToast('拉取节点失败：' + (err.message || err), 'err');
+      return null;
+    } finally {
+      if (subName) {
+        delete state.picker.refreshingSubs[subName];
+      } else {
+        state.nodePool.loading = false;
+      }
+      renderCurrentView();
+    }
+  }
+
+  async function loadFlowForSub(sub) {
+    if (!sub || !sub.name || sub.noFlow) return;
+    if (sub.source === 'local' && !sub.subUserinfo && !['localFirst', 'remoteFirst'].includes(sub.mergeSources)) {
+      return;
+    }
+    state.flows[sub.name] = { loading: true };
+    try {
+      var data = await apiFetch('/api/sub/flow/' + encodeURIComponent(sub.name));
+      state.flows[sub.name] = { loading: false, data: data };
+    } catch (e) {
+      state.flows[sub.name] = { loading: false, unavailable: true };
+    }
+    if (state.view === 'subs') {
+      renderCurrentView();
+    }
+  }
+
+  function loadAllFlows() {
+    state.subs.forEach(function (sub) {
+      if (!state.flows[sub.name]) {
+        loadFlowForSub(sub);
+      }
+    });
+  }
+
+  async function loadAdminUsers() {
+    if (!state.user || state.user.role !== 'admin') return;
+    state.adminLoading = true;
+    renderCurrentView();
+    try {
+      var list = await apiFetch('/auth/api/admin/users');
+      state.adminUsers = Array.isArray(list) ? list : [];
+    } catch (err) {
+      showToast('加载用户列表失败：' + err.message, 'err');
+    } finally {
+      state.adminLoading = false;
+      renderCurrentView();
+    }
+  }
+
+  /* -------------------- Chrome & Navigation -------------------- */
+
+  function updateShellChrome() {
+    var user = state.user || {};
+    var displayName = user.displayName || user.username || 'User';
+    dom.sidebarUserName.textContent = displayName;
+    dom.sidebarUsername.textContent = '@' + (user.username || '-');
+    dom.userAvatar.textContent = displayName.slice(0, 1).toUpperCase();
+    dom.mobileUserPill.textContent = displayName;
+
+    if (user.role === 'admin') {
+      dom.sidebarRoleBadge.classList.remove('hidden');
+      dom.navAdminBtn.classList.remove('hidden');
+    } else {
+      dom.sidebarRoleBadge.classList.add('hidden');
+      dom.navAdminBtn.classList.add('hidden');
+    }
+
+    dom.navExportCount.textContent = String(getExportLinks().length);
+    dom.navSubsCount.textContent = String(state.subs.length);
+    dom.mobileViewTitle.textContent = VIEW_TITLES[state.view] || 'Sub-Store';
+
+    var navBtns = dom.navList.querySelectorAll('.nav-item');
+    navBtns.forEach(function (btn) {
+      btn.classList.toggle('active', btn.dataset.view === state.view);
+    });
+  }
+
+  function switchView(nextView) {
+    if (nextView === 'admin' && (!state.user || state.user.role !== 'admin')) {
+      return;
+    }
+    state.view = nextView;
+    closeSidebarMobile();
+    updateShellChrome();
+    renderCurrentView();
+    if (nextView === 'subs') {
+      loadAllFlows();
+    } else if (nextView === 'admin') {
+      loadAdminUsers();
+    }
+  }
+
+  /* -------------------- Export View -------------------- */
+
+  function getFilteredNodesContext() {
+    var poolSubs = state.nodePool.subscriptions || [];
+    var search = state.picker.search.trim().toLowerCase();
+    var subFilter = state.picker.subFilter;
+    var protoFilter = state.picker.protoFilter;
+    var checkedFilter = state.picker.checkedFilter;
+
+    var protoSet = new Set();
+    var visibleGroups = [];
+    var visibleFlat = [];
+
+    for (var i = 0; i < poolSubs.length; i++) {
+      var subGroup = poolSubs[i];
+      var allSubNodes = subGroup.nodes || [];
+      for (var p = 0; p < allSubNodes.length; p++) {
+        if (allSubNodes[p].type) protoSet.add(allSubNodes[p].type);
+      }
+
+      if (subFilter !== '__all__' && subGroup.name !== subFilter) {
+        continue;
+      }
+
+      var filteredNodes = [];
+      for (var j = 0; j < allSubNodes.length; j++) {
+        var node = allSubNodes[j];
+        if (protoFilter !== '__all__' && node.type !== protoFilter) continue;
+        var checked = isNodeChecked(node.key);
+        if (checkedFilter === 'checked' && !checked) continue;
+        if (checkedFilter === 'unchecked' && checked) continue;
+        if (search) {
+          var haystack = (
+            node.name +
+            ' ' +
+            node.server +
+            ' ' +
+            node.type +
+            ' ' +
+            (node.subDisplayName || node.subName)
+          ).toLowerCase();
+          if (haystack.indexOf(search) === -1) continue;
+        }
+        filteredNodes.push(node);
+        visibleFlat.push(node);
+      }
+
+      // Include error subscription groups in grouped mode unless filtered to checked-only
+      if (
+        filteredNodes.length > 0 ||
+        (subGroup.status === 'error' && checkedFilter !== 'checked' && !search && protoFilter === '__all__')
+      ) {
+        visibleGroups.push({
+          sub: subGroup,
+          nodes: filteredNodes,
+        });
+      }
+    }
+
+    return {
+      protos: Array.from(protoSet).sort(),
+      groups: visibleGroups,
+      flat: visibleFlat,
+    };
+  }
+
+  function renderNodeRow(node, showSubTag) {
+    var checked = isNodeChecked(node.key);
+    var protoClass = 'proto-' + String(node.type || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    return (
+      '<div class="node-row' + (checked ? ' is-checked' : '') + '" data-action="toggle-node" data-node-key="' + escapeHtml(node.key) + '">' +
+        '<input class="node-check" type="checkbox" ' + (checked ? 'checked' : '') + ' tabindex="-1" />' +
+        '<div class="node-main">' +
+          '<div class="node-name">' + escapeHtml(node.name || '(未命名节点)') + '</div>' +
+          '<div class="node-meta">' +
+            '<span class="proto-badge ' + protoClass + '">' + escapeHtml(node.type || 'unknown') + '</span>' +
+            '<span class="mono">' + escapeHtml(node.server || '-') + (node.port ? ':' + escapeHtml(node.port) : '') + '</span>' +
+            (showSubTag ? '<span class="mini-tag">' + escapeHtml(node.subDisplayName || node.subName) + '</span>' : '') +
+          '</div>' +
+        '</div>' +
+        '<div class="node-tags">' +
+          (node.network ? '<span class="mini-tag">' + escapeHtml(node.network) + '</span>' : '') +
+          (node.tls ? '<span class="mini-tag">TLS</span>' : '') +
+          (node.udp ? '<span class="mini-tag">UDP</span>' : '') +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderExportView() {
+    var exportLinks = getExportLinks();
+    var active = getActiveExportLink();
+    var counts = countLoadedSelectedNodes();
+    var dirty = isExportDirty();
+
+    var html =
+      '<div class="page-header">' +
+        '<div>' +
+          '<h1 class="page-title">统一出口与节点勾选</h1>' +
+          '<p class="page-desc">保留订阅原有节点名称，自由勾选要汇总到统一出口链接中的节点。</p>' +
+        '</div>' +
+        '<div class="header-actions">' +
+          '<button class="btn" type="button" data-action="refresh-all-nodes"' + (state.nodePool.loading ? ' disabled' : '') + '>' +
+            (state.nodePool.loading ? '刷新中…' : '↻ 刷新节点池') +
+          '</button>' +
+          '<button class="btn btn-primary" type="button" data-action="open-new-export">+ 新建统一出口</button>' +
+        '</div>' +
+      '</div>';
+
+    if (!exportLinks.length) {
+      html +=
+        '<div class="empty-box">' +
+          '<h3>还没有统一出口链接</h3>' +
+          '<p>' +
+            (state.subs.length === 0
+              ? '先去“订阅储备池”添加订阅，或者先创建一个统一出口再慢慢勾选节点。'
+              : '你的储备池里已有 ' + state.subs.length + ' 条订阅，点击下方按钮立即生成统一出口并开始勾选节点。') +
+          '</p>' +
+          '<div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">' +
+            '<button class="btn btn-primary" type="button" data-action="quick-create-export">一键创建统一出口</button>' +
+            '<button class="btn" type="button" data-action="goto-subs">前往订阅储备池</button>' +
+          '</div>' +
+        '</div>';
+      dom.mainContent.innerHTML = html;
+      return;
+    }
+
+    // Export link tabs
+    html += '<div class="export-tabs">';
+    for (var i = 0; i < exportLinks.length; i++) {
+      var l = exportLinks[i];
+      var isAct = active && l.id === active.id;
+      html +=
+        '<button class="export-tab' + (isAct ? ' active' : '') + '" type="button" data-action="select-export-tab" data-link-id="' + escapeHtml(l.id) + '">' +
+          '<span>' + escapeHtml(l.name) + '</span>' +
+          '<span class="badge ' + (l.enabled ? 'badge-ok' : 'badge-err') + '">' + (l.enabled ? '启用' : '停用') + '</span>' +
+        '</button>';
+    }
+    html += '</div>';
+
+    // Active Export Link Card
+    if (active && state.draft) {
+      var baseUrl = location.origin + '/s/' + active.token;
+      var expired = active.expiresAt && Date.now() > active.expiresAt;
+      var selectionMode = state.draft.selectionMode;
+      var modeLabel = selectionMode === 'selected' ? '白名单自选（仅导出勾选节点）' : '全量排除（导出全部，跳过未勾选）';
+
+      html +=
+        '<section class="card">' +
+          '<div class="card-title-row">' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+              '<h2 class="card-title">' + escapeHtml(active.name) + '</h2>' +
+              '<span class="badge ' + (active.enabled && !expired ? 'badge-ok' : 'badge-err') + '">' +
+                (expired ? '已过期' : active.enabled ? '运行中' : '已停用') +
+              '</span>' +
+              '<span class="badge badge-muted">默认格式：' + escapeHtml(active.target || '按客户端自动识别') + '</span>' +
+              '<span class="badge badge-muted">已拉取 ' + Number(active.accessCount || 0) + ' 次</span>' +
+            '</div>' +
+            '<div class="header-actions">' +
+              '<button class="btn btn-sm" type="button" data-action="toggle-export-enabled" data-link-id="' + escapeHtml(active.id) + '">' +
+                (active.enabled ? '停用' : '启用') +
+              '</button>' +
+              '<button class="btn btn-sm" type="button" data-action="edit-export-meta" data-link-id="' + escapeHtml(active.id) + '">编辑配置</button>' +
+              '<button class="btn btn-sm btn-danger-outline" type="button" data-action="delete-export" data-link-id="' + escapeHtml(active.id) + '">删除</button>' +
+            '</div>' +
+          '</div>' +
+
+          '<div class="export-url-box">' +
+            '<span class="export-url-text mono">' + escapeHtml(baseUrl) + '</span>' +
+            '<button class="btn btn-primary btn-sm" type="button" data-action="copy-text" data-copy="' + escapeHtml(baseUrl) + '">复制统一链接</button>' +
+          '</div>' +
+
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">' +
+            '<div class="client-chips">' +
+              '<span style="font-size:12px;color:var(--text-muted);font-weight:600;">按客户端复制：</span>';
+      for (var c = 0; c < CLIENT_CHIPS.length; c++) {
+        var chip = CLIENT_CHIPS[c];
+        var chipUrl = chip.target ? baseUrl + '/' + encodeURIComponent(chip.target) : baseUrl;
+        html +=
+          '<button class="chip-btn" type="button" data-action="copy-text" data-copy="' + escapeHtml(chipUrl) + '" data-copy-msg="已复制 ' + escapeHtml(chip.label) + ' 链接">' +
+            escapeHtml(chip.label) +
+          '</button>';
+      }
+      html +=
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+              '<span style="font-size:12px;color:var(--text-muted);" title="' + escapeHtml(modeLabel) + '">筛选模式：</span>' +
+              '<div class="mode-switch">' +
+                '<button class="mode-opt' + (selectionMode === 'selected' ? ' active' : '') + '" type="button" data-action="set-selection-mode" data-mode="selected">自选节点</button>' +
+                '<button class="mode-opt' + (selectionMode === 'all' ? ' active' : '') + '" type="button" data-action="set-selection-mode" data-mode="all">全量排除</button>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+        '</section>';
+    }
+
+    // Node Picker Section
+    if (state.subs.length === 0) {
+      html +=
+        '<div class="empty-box">' +
+          '<h3>当前储备池还没有任何订阅</h3>' +
+          '<p>点击下方按钮添加你的机场订阅或自建节点，然后回来勾选需要导出的节点。</p>' +
+          '<button class="btn btn-primary" type="button" data-action="open-add-sub">+ 添加订阅到储备池</button>' +
+        '</div>';
+      dom.mainContent.innerHTML = html;
+      return;
+    }
+
+    var ctx = getFilteredNodesContext();
+    var poolSubs = state.nodePool.subscriptions || [];
+
+    html += '<section class="card">';
+    html +=
+      '<div class="card-title-row">' +
+        '<div>' +
+          '<h2 class="card-title">节点勾选工作台</h2>' +
+          '<div class="field-hint" style="margin-top:2px;">' +
+            '当前已选 <strong style="color:var(--primary);">' + counts.selected + '</strong> / ' + counts.total + ' 个在线节点' +
+            (state.draft && state.draft.selectionMode === 'selected'
+              ? '（仅导出现已勾选节点；新增订阅不会自动加入出口）'
+              : '（导出除未勾选外的所有节点；新增订阅默认包含）') +
+          '</div>' +
+        '</div>' +
+        '<div class="header-actions">' +
+          '<div class="mode-switch">' +
+            '<button class="mode-opt' + (state.picker.groupMode === 'grouped' ? ' active' : '') + '" type="button" data-action="set-group-mode" data-group-mode="grouped">按订阅分组</button>' +
+            '<button class="mode-opt' + (state.picker.groupMode === 'flat' ? ' active' : '') + '" type="button" data-action="set-group-mode" data-group-mode="flat">平铺列表</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+
+    // Toolbar
+    html +=
+      '<div class="toolbar-grid">' +
+        '<input id="pickerSearchInput" class="input" type="search" placeholder="搜索节点名、服务器、协议或订阅名…" value="' + escapeHtml(state.picker.search) + '" />' +
+        '<select id="pickerProtoSelect" class="select">' +
+          '<option value="__all__">全部协议</option>';
+    for (var pr = 0; pr < ctx.protos.length; pr++) {
+      var pt = ctx.protos[pr];
+      html += '<option value="' + escapeHtml(pt) + '"' + (state.picker.protoFilter === pt ? ' selected' : '') + '>' + escapeHtml(pt.toUpperCase()) + '</option>';
+    }
+    html +=
+        '</select>' +
+        '<select id="pickerCheckedSelect" class="select">' +
+          '<option value="all"' + (state.picker.checkedFilter === 'all' ? ' selected' : '') + '>全部状态</option>' +
+          '<option value="checked"' + (state.picker.checkedFilter === 'checked' ? ' selected' : '') + '>仅看已选</option>' +
+          '<option value="unchecked"' + (state.picker.checkedFilter === 'unchecked' ? ' selected' : '') + '>仅看未选</option>' +
+        '</select>' +
+        '<button class="btn btn-sm" type="button" data-action="reset-picker-filters">重置筛选</button>' +
+      '</div>';
+
+    // Subscription pills
+    if (poolSubs.length > 0) {
+      html += '<div class="sub-pills">';
+      html +=
+        '<button class="pill-filter' + (state.picker.subFilter === '__all__' ? ' active' : '') + '" type="button" data-action="set-sub-filter" data-sub-name="__all__">' +
+          '全部订阅 (' + counts.selected + '/' + counts.total + ')' +
+        '</button>';
+      for (var sp = 0; sp < poolSubs.length; sp++) {
+        var sg = poolSubs[sp];
+        var sgNodes = sg.nodes || [];
+        var sgChecked = 0;
+        for (var sk = 0; sk < sgNodes.length; sk++) {
+          if (isNodeChecked(sgNodes[sk].key)) sgChecked++;
+        }
+        var activePill = state.picker.subFilter === sg.name;
+        html +=
+          '<button class="pill-filter' + (activePill ? ' active' : '') + '" type="button" data-action="set-sub-filter" data-sub-name="' + escapeHtml(sg.name) + '">' +
+            '<span>' + escapeHtml(sg.displayName || sg.name) + '</span>' +
+            (sg.status === 'error'
+              ? '<span class="badge badge-err">失败</span>'
+              : '<span>(' + sgChecked + '/' + sgNodes.length + ')</span>') +
+          '</button>';
+      }
+      html += '</div>';
+    }
+
+    // Batch actions bar
+    html +=
+      '<div class="batch-bar">' +
+        '<span style="font-size:12.5px;color:var(--text-muted);">当前筛选命中 <strong>' + ctx.flat.length + '</strong> 个节点</span>' +
+        '<div class="batch-actions">' +
+          '<button class="btn btn-sm" type="button" data-action="batch-select" data-mode="all"' + (ctx.flat.length === 0 ? ' disabled' : '') + '>全选当前结果</button>' +
+          '<button class="btn btn-sm" type="button" data-action="batch-select" data-mode="none"' + (ctx.flat.length === 0 ? ' disabled' : '') + '>取消当前结果</button>' +
+          '<button class="btn btn-sm" type="button" data-action="batch-select" data-mode="invert"' + (ctx.flat.length === 0 ? ' disabled' : '') + '>反选当前结果</button>' +
+          (state.picker.groupMode === 'grouped'
+            ? '<button class="btn btn-sm" type="button" data-action="toggle-collapse-all">展开/折叠全部</button>'
+            : '') +
+        '</div>' +
+      '</div>';
+
+    if (state.nodePool.loading && poolSubs.length === 0) {
+      html += '<div class="loading-box">正在从订阅拉取节点列表…</div>';
+    } else if (state.picker.groupMode === 'flat') {
+      if (ctx.flat.length === 0) {
+        html += '<div class="loading-box">没有符合当前筛选条件的节点</div>';
+      } else {
+        html += '<div class="sub-group"><div class="node-list">';
+        for (var f = 0; f < ctx.flat.length; f++) {
+          html += renderNodeRow(ctx.flat[f], true);
+        }
+        html += '</div></div>';
+      }
+    } else if (ctx.groups.length === 0) {
+      html += '<div class="loading-box">没有符合当前筛选条件的节点</div>';
+    } else {
+      for (var g = 0; g < ctx.groups.length; g++) {
+        var grp = ctx.groups[g];
+        var subInfo = grp.sub;
+        var grpNodes = grp.nodes;
+        var collapsed = Boolean(state.picker.collapsedSubs[subInfo.name]);
+        var checkedInGroup = 0;
+        for (var gn = 0; gn < grpNodes.length; gn++) {
+          if (isNodeChecked(grpNodes[gn].key)) checkedInGroup++;
+        }
+        var allCheckedInGroup = grpNodes.length > 0 && checkedInGroup === grpNodes.length;
+        var someCheckedInGroup = checkedInGroup > 0 && checkedInGroup < grpNodes.length;
+        var isSubRefreshing = Boolean(state.picker.refreshingSubs[subInfo.name]);
+
+        html += '<div class="sub-group">';
+        html +=
+          '<div class="sub-group-header' + (collapsed ? ' collapsed' : '') + '">' +
+            '<div class="sub-group-left">' +
+              '<input class="node-check" type="checkbox" data-action="toggle-sub-group" data-sub-name="' + escapeHtml(subInfo.name) + '"' +
+                (allCheckedInGroup ? ' checked' : '') +
+                (someCheckedInGroup ? ' data-indeterminate="1"' : '') +
+                (grpNodes.length === 0 ? ' disabled' : '') + ' />' +
+              '<div class="sub-group-title" data-action="toggle-sub-collapse" data-sub-name="' + escapeHtml(subInfo.name) + '">' +
+                '<span>' + (collapsed ? '▸' : '▾') + '</span>' +
+                '<span>' + escapeHtml(subInfo.displayName || subInfo.name) + '</span>' +
+                '<span class="badge badge-muted">' + checkedInGroup + ' / ' + grpNodes.length + '</span>' +
+                (subInfo.source === 'local' ? '<span class="badge badge-muted">本地</span>' : '') +
+                (subInfo.status === 'error' ? '<span class="badge badge-err">拉取失败</span>' : '') +
+              '</div>' +
+            '</div>' +
+            '<div class="header-actions">' +
+              '<button class="btn btn-sm" type="button" data-action="refresh-single-sub" data-sub-name="' + escapeHtml(subInfo.name) + '"' + (isSubRefreshing ? ' disabled' : '') + '>' +
+                (isSubRefreshing ? '刷新中…' : '刷新') +
+              '</button>' +
+              '<button class="btn btn-sm" type="button" data-action="open-edit-sub" data-sub-name="' + escapeHtml(subInfo.name) + '">编辑订阅</button>' +
+            '</div>' +
+          '</div>';
+
+        if (!collapsed) {
+          if (subInfo.status === 'error') {
+            html +=
+              '<div class="sub-error-banner">' +
+                '<span>拉取失败：' + escapeHtml(subInfo.error || '未知错误') + '（可点击右侧“编辑订阅”调整 User-Agent 或检查链接）</span>' +
+                '<button class="btn btn-sm" type="button" data-action="open-edit-sub" data-sub-name="' + escapeHtml(subInfo.name) + '">去调整</button>' +
+              '</div>';
+          }
+          if (grpNodes.length > 0) {
+            html += '<div class="node-list">';
+            for (var r = 0; r < grpNodes.length; r++) {
+              html += renderNodeRow(grpNodes[r], false);
+            }
+            html += '</div>';
+          } else if (subInfo.status !== 'error') {
+            html += '<div class="loading-box" style="padding:18px;">该订阅下暂无节点</div>';
+          }
+        }
+        html += '</div>';
+      }
+    }
+
+    html += '</section>';
+
+    if (dirty) {
+      html +=
+        '<div class="save-bar">' +
+          '<div class="save-bar-info">' +
+            '<span class="save-dot"></span>' +
+            '<span>当前出口 <strong>' + escapeHtml(active.name) + '</strong> 有未保存更改（已选 ' + counts.selected + ' 个节点）</span>' +
+          '</div>' +
+          '<div class="header-actions">' +
+            '<button class="btn btn-sm" type="button" data-action="discard-export-draft"' + (state.savingExport ? ' disabled' : '') + '>撤销更改</button>' +
+            '<button class="btn btn-primary btn-sm" type="button" data-action="save-export-draft"' + (state.savingExport ? ' disabled' : '') + '>' +
+              (state.savingExport ? '保存中…' : '保存出口配置') +
+            '</button>' +
+          '</div>' +
+        '</div>';
+    }
+
+    dom.mainContent.innerHTML = html;
+
+    // Set indeterminate checkboxes & restore focus if user is typing in search
+    var indetChecks = dom.mainContent.querySelectorAll('input[data-indeterminate="1"]');
+    indetChecks.forEach(function (cb) {
+      cb.indeterminate = true;
+    });
+  }
+
+  /* -------------------- Subscriptions Pool View -------------------- */
+
+  function renderFlowHtml(subName) {
+    var entry = state.flows[subName];
+    if (!entry) return '';
+    if (entry.loading) {
+      return '<div class="flow-box"><span>正在获取流量信息…</span></div>';
+    }
+    if (entry.unavailable || !entry.data) return '';
+
+    var f = entry.data;
+    var used = Number(f.usage && f.usage.upload ? f.usage.upload : 0) + Number(f.usage && f.usage.download ? f.usage.download : 0);
+    var total = Number(f.total || 0);
+    var pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+    var barCls = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : '';
+    var expireStr = f.expires ? '到期：' + formatDateOnly(f.expires) : f.remainingDays != null ? '距重置：' + f.remainingDays + ' 天' : '';
+
+    return (
+      '<div class="flow-box">' +
+        '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+          '<span>' + (total > 0 ? '已用 ' + formatBytes(used) + ' / ' + formatBytes(total) + ' (' + pct + '%)' : '已用 ' + formatBytes(used)) + '</span>' +
+          (expireStr ? '<span>' + escapeHtml(expireStr) + '</span>' : '') +
+        '</div>' +
+        (total > 0
+          ? '<div class="flow-track"><div class="flow-fill ' + barCls + '" style="width:' + pct + '%"></div></div>'
+          : '') +
+      '</div>'
+    );
+  }
+
+  function renderSubsView() {
+    var poolMap = {};
+    (state.nodePool.subscriptions || []).forEach(function (s) {
+      poolMap[s.name] = s;
+    });
+
+    var query = state.subsSearch.trim().toLowerCase();
+    var list = state.subs.filter(function (s) {
+      if (!query) return true;
+      return (
+        String(s.displayName || '').toLowerCase().indexOf(query) !== -1 ||
+        String(s.name || '').toLowerCase().indexOf(query) !== -1 ||
+        String(s.url || '').toLowerCase().indexOf(query) !== -1
+      );
+    });
+
+    var html =
+      '<div class="page-header">' +
+        '<div>' +
+          '<h1 class="page-title">订阅储备池</h1>' +
+          '<p class="page-desc">这里存放你的所有机场订阅和自建节点，原始节点名称完整保留，可在“统一出口”按需勾选。</p>' +
+        '</div>' +
+        '<div class="header-actions">' +
+          '<button class="btn" type="button" data-action="refresh-all-nodes"' + (state.nodePool.loading ? ' disabled' : '') + '>' +
+            (state.nodePool.loading ? '刷新中…' : '↻ 刷新全部节点') +
+          '</button>' +
+          '<button class="btn btn-primary" type="button" data-action="open-add-sub">+ 添加订阅</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="card" style="padding:12px 14px;">' +
+        '<input id="subsSearchInput" class="input" type="search" placeholder="搜索订阅名称或链接…" value="' + escapeHtml(state.subsSearch) + '" />' +
+      '</div>';
+
+    if (list.length === 0) {
+      html +=
+        '<div class="empty-box">' +
+          '<h3>' + (state.subs.length === 0 ? '储备池还是空的' : '没有匹配的订阅') + '</h3>' +
+          '<p>' + (state.subs.length === 0 ? '添加你的第一个机场订阅或自建节点吧。' : '换个关键词试试。') + '</p>' +
+          (state.subs.length === 0 ? '<button class="btn btn-primary" type="button" data-action="open-add-sub">+ 添加订阅</button>' : '') +
+        '</div>';
+      dom.mainContent.innerHTML = html;
+      return;
+    }
+
+    html += '<div class="subs-grid">';
+    for (var i = 0; i < list.length; i++) {
+      var sub = list[i];
+      var poolInfo = poolMap[sub.name];
+      var isLocal = sub.source === 'local';
+      var statusBadge = !poolInfo
+        ? '<span class="badge badge-muted">待拉取</span>'
+        : poolInfo.status === 'error'
+          ? '<span class="badge badge-err">拉取失败</span>'
+          : '<span class="badge badge-ok">' + poolInfo.nodeCount + ' 个节点</span>';
+
+      html +=
+        '<article class="sub-card">' +
+          '<div class="sub-card-head">' +
+            '<div style="min-width:0;">' +
+              '<h3 class="sub-card-name">' + escapeHtml(sub.displayName || sub.name) + '</h3>' +
+              (sub.displayName && sub.displayName !== sub.name
+                ? '<div class="sub-card-slug mono">ID: ' + escapeHtml(sub.name) + '</div>'
+                : '') +
+            '</div>' +
+            '<div style="display:flex;gap:5px;flex-shrink:0;flex-wrap:wrap;">' +
+              '<span class="badge badge-muted">' + (isLocal ? '本地节点' : '远程订阅') + '</span>' +
+              statusBadge +
+            '</div>' +
+          '</div>' +
+
+          '<div class="sub-url-preview mono" title="' + escapeHtml(isLocal ? '本地节点内容' : sub.url || '') + '">' +
+            (isLocal
+              ? '本地节点（' + (sub.content ? sub.content.split(/\r?\n/).filter(Boolean).length : 0) + ' 行）'
+              : escapeHtml((sub.url || '').split(/[\r\n]+/)[0] || '未填写链接')) +
+          '</div>' +
+
+          (poolInfo && poolInfo.status === 'error'
+            ? '<div style="font-size:12px;color:var(--danger);">错误：' + escapeHtml(poolInfo.error || '拉取失败') + '</div>'
+            : '') +
+
+          renderFlowHtml(sub.name) +
+
+          '<div class="sub-card-actions">' +
+            '<button class="btn btn-primary btn-sm" type="button" data-action="pick-sub-in-export" data-sub-name="' + escapeHtml(sub.name) + '">去出口勾选</button>' +
+            '<button class="btn btn-sm" type="button" data-action="preview-sub-nodes" data-sub-name="' + escapeHtml(sub.name) + '">预览节点</button>' +
+            '<button class="btn btn-sm" type="button" data-action="open-edit-sub" data-sub-name="' + escapeHtml(sub.name) + '">编辑</button>' +
+            '<button class="btn btn-sm btn-danger-outline" type="button" data-action="delete-sub" data-sub-name="' + escapeHtml(sub.name) + '">删除</button>' +
+          '</div>' +
+        '</article>';
+    }
+    html += '</div>';
+
+    dom.mainContent.innerHTML = html;
+  }
+
+  /* -------------------- Account View -------------------- */
+
+  function renderAccountView() {
+    var user = state.user || {};
+    var legacyLinks = getLegacyLinks();
+    var nativePrefix = location.origin + '/u/' + (user.subKey || '');
+
+    var html =
+      '<div class="page-header">' +
+        '<div>' +
+          '<h1 class="page-title">账户与安全</h1>' +
+          '<p class="page-desc">查看当前账号密钥、修改登录密码，及管理历史单项分享链接。</p>' +
+        '</div>' +
+      '</div>' +
+
+      '<section class="card">' +
+        '<div class="card-title-row"><h2 class="card-title">当前账号信息</h2></div>' +
+        '<div class="form-grid-2">' +
+          '<div><span style="color:var(--text-muted);font-size:12px;">用户名</span><div class="mono" style="font-weight:700;">' + escapeHtml(user.username || '-') + '</div></div>' +
+          '<div><span style="color:var(--text-muted);font-size:12px;">显示名称 / 角色</span><div style="font-weight:700;">' + escapeHtml(user.displayName || user.username || '-') + ' · ' + (user.role === 'admin' ? '管理员' : '普通用户') + '</div></div>' +
+        '</div>' +
+        '<div style="margin-top:14px;">' +
+          '<span style="color:var(--text-muted);font-size:12px;">专属订阅前缀（仅用于客户端拉取单订阅 /download/...）</span>' +
+          '<div class="export-url-box">' +
+            '<span class="export-url-text mono">' + escapeHtml(nativePrefix) + '</span>' +
+            '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="' + escapeHtml(nativePrefix) + '">复制前缀</button>' +
+            '<button class="btn btn-sm btn-danger-outline" type="button" data-action="rotate-subkey">重置订阅密钥</button>' +
+          '</div>' +
+        '</div>' +
+      '</section>' +
+
+      '<section class="card">' +
+        '<div class="card-title-row"><h2 class="card-title">修改登录密码</h2></div>' +
+        '<form id="passwordForm" style="max-width:420px;">' +
+          '<div class="field"><label>当前密码</label><input class="input" type="password" name="currentPassword" required autocomplete="current-password" /></div>' +
+          '<div class="field"><label>新密码（至少 6 位）</label><input class="input" type="password" name="newPassword" required minlength="6" autocomplete="new-password" /></div>' +
+          '<div class="field"><label>确认新密码</label><input class="input" type="password" name="confirmPassword" required minlength="6" autocomplete="new-password" /></div>' +
+          '<button class="btn btn-primary" type="submit">保存新密码</button>' +
+        '</form>' +
+      '</section>';
+
+    if (legacyLinks.length > 0) {
+      html +=
+        '<section class="card">' +
+          '<div class="card-title-row"><h2 class="card-title">其他自定义链接（单项订阅 / 组合 / 文件）</h2></div>' +
+          '<div class="table-wrap"><table><thead><tr><th>名称</th><th>来源</th><th>链接</th><th>状态</th><th>操作</th></tr></thead><tbody>';
+      for (var i = 0; i < legacyLinks.length; i++) {
+        var lk = legacyLinks[i];
+        var fullUrl = location.origin + '/s/' + lk.token + (lk.target ? '/' + encodeURIComponent(lk.target) : '');
+        html +=
+          '<tr>' +
+            '<td><strong>' + escapeHtml(lk.name) + '</strong></td>' +
+            '<td>' + escapeHtml(lk.sourceType) + ': ' + escapeHtml(lk.sourceName || '-') + '</td>' +
+            '<td class="mono" style="font-size:12px;">' + escapeHtml(fullUrl) + '</td>' +
+            '<td><span class="badge ' + (lk.enabled ? 'badge-ok' : 'badge-err') + '">' + (lk.enabled ? '启用' : '停用') + '</span></td>' +
+            '<td>' +
+              '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="' + escapeHtml(fullUrl) + '">复制</button> ' +
+              '<button class="btn btn-sm btn-danger-outline" type="button" data-action="delete-export" data-link-id="' + escapeHtml(lk.id) + '">删除</button>' +
+            '</td>' +
+          '</tr>';
+      }
+      html += '</tbody></table></div></section>';
+    }
+
+    dom.mainContent.innerHTML = html;
+  }
+
+  /* -------------------- Admin View -------------------- */
+
+  function renderAdminView() {
+    if (!state.user || state.user.role !== 'admin') {
+      dom.mainContent.innerHTML = '<div class="card">仅管理员可访问此页面。</div>';
+      return;
+    }
+
+    var html =
+      '<div class="page-header">' +
+        '<div>' +
+          '<h1 class="page-title">用户管理</h1>' +
+          '<p class="page-desc">创建与管理多用户账号。每位用户的订阅储备池与统一出口完全隔离。</p>' +
+        '</div>' +
+        '<div class="header-actions">' +
+          '<button class="btn" type="button" data-action="reload-admin-users">↻ 刷新列表</button>' +
+          '<button class="btn btn-primary" type="button" data-action="open-create-user">+ 新建用户</button>' +
+        '</div>' +
+      '</div>';
+
+    if (state.adminLoading && state.adminUsers.length === 0) {
+      html += '<div class="card"><div class="loading-box">正在加载用户列表…</div></div>';
+      dom.mainContent.innerHTML = html;
+      return;
+    }
+
+    html +=
+      '<section class="card"><div class="table-wrap"><table>' +
+        '<thead><tr><th>用户名</th><th>显示名称</th><th>角色</th><th>状态</th><th>订阅 / 出口数</th><th>最近登录</th><th>操作</th></tr></thead>' +
+        '<tbody>';
+
+    for (var i = 0; i < state.adminUsers.length; i++) {
+      var u = state.adminUsers[i];
+      var stats = u.stats || {};
+      var isSelf = state.user && u.id === state.user.id;
+      html +=
+        '<tr>' +
+          '<td class="mono"><strong>' + escapeHtml(u.username) + '</strong></td>' +
+          '<td>' + escapeHtml(u.displayName || u.username) + '</td>' +
+          '<td>' + (u.role === 'admin' ? '<span class="badge badge-ok">管理员</span>' : '<span class="badge badge-muted">用户</span>') + '</td>' +
+          '<td>' + (u.disabled ? '<span class="badge badge-err">已禁用</span>' : '<span class="badge badge-ok">正常</span>') + '</td>' +
+          '<td>' + Number(stats.subs || 0) + ' 订阅 / ' + Number(stats.links || 0) + ' 出口</td>' +
+          '<td>' + escapeHtml(formatTimestamp(u.lastLoginAt)) + '</td>' +
+          '<td>' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+              '<button class="btn btn-sm" type="button" data-action="open-edit-user" data-user-id="' + escapeHtml(u.id) + '">改密/编辑</button>' +
+              '<button class="btn btn-sm" type="button" data-action="admin-rotate-key" data-user-id="' + escapeHtml(u.id) + '">重置密钥</button>' +
+              (!isSelf && u.role !== 'admin'
+                ? '<button class="btn btn-sm" type="button" data-action="admin-toggle-disable" data-user-id="' + escapeHtml(u.id) + '">' + (u.disabled ? '启用' : '禁用') + '</button>' +
+                  '<button class="btn btn-sm btn-danger-outline" type="button" data-action="admin-delete-user" data-user-id="' + escapeHtml(u.id) + '">删除</button>'
+                : '') +
+            '</div>' +
+          '</td>' +
+        '</tr>';
+    }
+
+    html += '</tbody></table></div></section>';
+    dom.mainContent.innerHTML = html;
+  }
+
+  function renderCurrentView() {
+    updateShellChrome();
+    if (state.view === 'export') renderExportView();
+    else if (state.view === 'subs') renderSubsView();
+    else if (state.view === 'account') renderAccountView();
+    else if (state.view === 'admin') renderAdminView();
+  }
+
+  /* -------------------- Modals -------------------- */
+
+  function openModal(innerHtml, wide) {
+    dom.modalRoot.innerHTML =
+      '<div class="modal-card' + (wide ? ' wide' : '') + '">' + innerHtml + '</div>';
+    dom.modalRoot.classList.remove('hidden');
+  }
+
+  function closeModal() {
+    dom.modalRoot.classList.add('hidden');
+    dom.modalRoot.innerHTML = '';
+  }
+
+  function openExportModal(existingLink) {
+    var isEdit = Boolean(existingLink);
+    var currentTarget = existingLink ? existingLink.target || '' : '';
+    var currentExp = existingLink && existingLink.expiresAt ? new Date(existingLink.expiresAt).toISOString().slice(0, 16) : '';
+    var currentMode = existingLink ? existingLink.selectionMode || 'all' : 'selected';
+
+    var targetOptions = ['', 'ClashMeta', 'sing-box', 'Shadowrocket', 'Surge', 'Loon', 'Stash', 'QuantumultX', 'URI', 'JSON'];
+    var optsHtml = '';
+    for (var i = 0; i < targetOptions.length; i++) {
+      var val = targetOptions[i];
+      var label = val === '' ? '不固定（根据客户端 User-Agent 自动识别）' : val;
+      optsHtml += '<option value="' + escapeHtml(val) + '"' + (currentTarget === val ? ' selected' : '') + '>' + escapeHtml(label) + '</option>';
+    }
+
+    openModal(
+      '<div class="modal-header">' +
+        '<h3>' + (isEdit ? '编辑统一出口配置' : '新建统一出口') + '</h3>' +
+        '<button class="icon-btn" type="button" data-action="close-modal">✕</button>' +
+      '</div>' +
+      '<form id="exportLinkForm">' +
+        '<input type="hidden" name="linkId" value="' + escapeHtml(existingLink ? existingLink.id : '') + '" />' +
+        '<div class="field">' +
+          '<label>出口名称</label>' +
+          '<input class="input" name="name" required placeholder="例如：自用统一出口 / 手机常用" value="' + escapeHtml(existingLink ? existingLink.name : '自用统一出口') + '" />' +
+        '</div>' +
+        '<div class="field">' +
+          '<label>默认输出格式</label>' +
+          '<select class="select" name="target">' + optsHtml + '</select>' +
+        '</div>' +
+        (!isEdit
+          ? '<div class="field">' +
+              '<label>节点筛选模式</label>' +
+              '<select class="select" name="selectionMode">' +
+                '<option value="selected"' + (currentMode === 'selected' ? ' selected' : '') + '>自选节点（只导出勾选的节点，推荐）</option>' +
+                '<option value="all"' + (currentMode === 'all' ? ' selected' : '') + '>全量排除（导出全部节点，仅跳过取消勾选的）</option>' +
+              '</select>' +
+            '</div>'
+          : '') +
+        '<div class="field">' +
+          '<label>过期时间（可选，留空表示永久有效）</label>' +
+          '<input class="input" type="datetime-local" name="expiresAt" value="' + escapeHtml(currentExp) + '" />' +
+        '</div>' +
+        (isEdit
+          ? '<div class="field" style="display:flex;align-items:center;gap:8px;">' +
+              '<input type="checkbox" id="rotateTokenChk" name="rotateToken" style="width:16px;height:16px;" />' +
+              '<label for="rotateTokenChk" style="margin:0;font-weight:500;">同时重新生成随机链接（旧链接会立即失效）</label>' +
+            '</div>'
+          : '') +
+        '<div class="modal-footer">' +
+          '<button class="btn" type="button" data-action="close-modal">取消</button>' +
+          '<button class="btn btn-primary" type="submit">' + (isEdit ? '保存配置' : '立即创建') + '</button>' +
+        '</div>' +
+      '</form>',
+    );
+  }
+
+  function openSubModal(existingSub) {
+    var isEdit = Boolean(existingSub);
+    var source = existingSub && existingSub.source === 'local' ? 'local' : 'remote';
+    var displayName = existingSub ? existingSub.displayName || existingSub.name : '';
+
+    openModal(
+      '<div class="modal-header">' +
+        '<h3>' + (isEdit ? '编辑订阅' : '添加订阅到储备池') + '</h3>' +
+        '<button class="icon-btn" type="button" data-action="close-modal">✕</button>' +
+      '</div>' +
+      '<form id="subForm">' +
+        '<input type="hidden" name="origName" value="' + escapeHtml(existingSub ? existingSub.name : '') + '" />' +
+        '<input type="hidden" name="source" id="subSourceInput" value="' + escapeHtml(source) + '" />' +
+        '<div class="segment">' +
+          '<button class="segment-btn' + (source === 'remote' ? ' active' : '') + '" type="button" data-action="switch-sub-source" data-source="remote">远程订阅链接</button>' +
+          '<button class="segment-btn' + (source === 'local' ? ' active' : '') + '" type="button" data-action="switch-sub-source" data-source="local">本地节点内容</button>' +
+        '</div>' +
+        '<div class="field">' +
+          '<label>订阅名称</label>' +
+          '<input class="input" name="displayName" required placeholder="例如：主力机场 / 日本自建" value="' + escapeHtml(displayName) + '" />' +
+        '</div>' +
+        '<div class="field' + (source === 'local' ? ' hidden' : '') + '" id="subRemoteField">' +
+          '<label>订阅链接（支持多条，每行一个）</label>' +
+          '<textarea class="textarea mono" name="url" placeholder="https://example.com/sub?token=...">' + escapeHtml(existingSub ? existingSub.url || '' : '') + '</textarea>' +
+        '</div>' +
+        '<div class="field' + (source === 'remote' ? ' hidden' : '') + '" id="subLocalField">' +
+          '<label>节点内容（支持 URI / Clash YAML / Base64）</label>' +
+          '<textarea class="textarea mono" name="content" style="min-height:150px;" placeholder="vless://...&#10;ss://...">' + escapeHtml(existingSub ? existingSub.content || '' : '') + '</textarea>' +
+        '</div>' +
+        '<details class="advanced-box">' +
+          '<summary>高级选项（User-Agent / 拉取代理 / 内部标识）</summary>' +
+          '<div class="field">' +
+            '<label>User-Agent（部分机场会限制 UA）</label>' +
+            '<input class="input mono" id="subUaInput" name="ua" placeholder="留空使用默认" value="' + escapeHtml(existingSub ? existingSub.ua || '' : '') + '" />' +
+            '<div class="client-chips" style="margin-top:6px;">' +
+              '<button class="chip-btn" type="button" data-action="fill-ua" data-ua="clash.meta">clash.meta</button>' +
+              '<button class="chip-btn" type="button" data-action="fill-ua" data-ua="Shadowrocket/2100">Shadowrocket</button>' +
+              '<button class="chip-btn" type="button" data-action="fill-ua" data-ua="sing-box">sing-box</button>' +
+              '<button class="chip-btn" type="button" data-action="fill-ua" data-ua="">清空</button>' +
+            '</div>' +
+          '</div>' +
+          '<div class="form-grid-2">' +
+            '<div class="field">' +
+              '<label>拉取代理（可选）</label>' +
+              '<input class="input mono" name="proxy" placeholder="http://127.0.0.1:7890" value="' + escapeHtml(existingSub ? existingSub.proxy || '' : '') + '" />' +
+            '</div>' +
+            '<div class="field">' +
+              '<label>自定义流量信息（可选）</label>' +
+              '<input class="input mono" name="subUserinfo" placeholder="upload=...; download=...; total=..." value="' + escapeHtml(existingSub ? existingSub.subUserinfo || '' : '') + '" />' +
+            '</div>' +
+          '</div>' +
+          '<div class="field" style="display:flex;align-items:center;gap:8px;">' +
+            '<input type="checkbox" id="subPassUaChk" name="passThroughUA" style="width:16px;height:16px;"' + (existingSub && existingSub.passThroughUA ? ' checked' : '') + ' />' +
+            '<label for="subPassUaChk" style="margin:0;font-weight:500;">透传客户端请求 User-Agent</label>' +
+          '</div>' +
+          (isEdit
+            ? '<div class="field"><label>内部标识（不含 / 与 ::）</label><input class="input mono" name="slugName" value="' + escapeHtml(existingSub.name) + '" /></div>'
+            : '') +
+        '</details>' +
+        '<div class="modal-footer">' +
+          '<button class="btn" type="button" data-action="close-modal">取消</button>' +
+          '<button class="btn btn-primary" type="submit">保存并拉取节点</button>' +
+        '</div>' +
+      '</form>',
+      true,
+    );
+  }
+
+  function openPreviewSubModal(subName) {
+    var subObj = state.subs.find(function (s) {
+      return s.name === subName;
+    });
+    var poolEntry = (state.nodePool.subscriptions || []).find(function (s) {
+      return s.name === subName;
+    });
+    var title = (subObj && (subObj.displayName || subObj.name)) || subName;
+    var nodes = poolEntry ? poolEntry.nodes || [] : [];
+
+    var body = '';
+    if (!poolEntry) {
+      body = '<div class="loading-box">暂未拉取该订阅节点，点击下方刷新即可拉取。</div>';
+    } else if (poolEntry.status === 'error') {
+      body = '<div class="sub-error-banner">拉取失败：' + escapeHtml(poolEntry.error || '未知错误') + '</div>';
+    } else if (nodes.length === 0) {
+      body = '<div class="loading-box">该订阅下暂无节点</div>';
+    } else {
+      body = '<div class="sub-group" style="max-height:55vh;overflow-y:auto;"><div class="node-list">';
+      for (var i = 0; i < nodes.length; i++) {
+        var n = nodes[i];
+        var protoClass = 'proto-' + String(n.type || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+        body +=
+          '<div class="node-row" style="cursor:default;">' +
+            '<div class="node-main">' +
+              '<div class="node-name">' + escapeHtml(n.name || '(未命名节点)') + '</div>' +
+              '<div class="node-meta">' +
+                '<span class="proto-badge ' + protoClass + '">' + escapeHtml(n.type || 'unknown') + '</span>' +
+                '<span class="mono">' + escapeHtml(n.server || '-') + (n.port ? ':' + escapeHtml(n.port) : '') + '</span>' +
+              '</div>' +
+            '</div>' +
+            '<div class="node-tags">' +
+              (n.network ? '<span class="mini-tag">' + escapeHtml(n.network) + '</span>' : '') +
+              (n.tls ? '<span class="mini-tag">TLS</span>' : '') +
+            '</div>' +
+          '</div>';
+      }
+      body += '</div></div>';
+    }
+
+    openModal(
+      '<div class="modal-header">' +
+        '<h3>节点预览 · ' + escapeHtml(title) + ' (' + nodes.length + ')</h3>' +
+        '<button class="icon-btn" type="button" data-action="close-modal">✕</button>' +
+      '</div>' +
+      body +
+      '<div class="modal-footer">' +
+        '<button class="btn" type="button" data-action="refresh-preview-sub" data-sub-name="' + escapeHtml(subName) + '">↻ 重新拉取</button>' +
+        '<button class="btn btn-primary" type="button" data-action="pick-sub-in-export" data-sub-name="' + escapeHtml(subName) + '">去统一出口勾选</button>' +
+      '</div>',
+      true,
+    );
+  }
+
+  function openUserModal(existingUser) {
+    var isEdit = Boolean(existingUser);
+    openModal(
+      '<div class="modal-header">' +
+        '<h3>' + (isEdit ? '编辑用户 · ' + escapeHtml(existingUser.username) : '新建用户') + '</h3>' +
+        '<button class="icon-btn" type="button" data-action="close-modal">✕</button>' +
+      '</div>' +
+      '<form id="adminUserForm">' +
+        '<input type="hidden" name="userId" value="' + escapeHtml(existingUser ? existingUser.id : '') + '" />' +
+        (!isEdit
+          ? '<div class="field"><label>用户名（2-32 位字母/数字/._-）</label><input class="input mono" name="username" required pattern="[a-zA-Z0-9._-]{2,32}" /></div>'
+          : '') +
+        '<div class="field"><label>显示名称</label><input class="input" name="displayName" value="' + escapeHtml(existingUser ? existingUser.displayName || '' : '') + '" placeholder="可选" /></div>' +
+        '<div class="field"><label>' + (isEdit ? '重置密码（留空不修改）' : '初始密码（至少 6 位）') + '</label><input class="input" type="password" name="password"' + (isEdit ? '' : ' required minlength="6"') + ' /></div>' +
+        '<div class="modal-footer">' +
+          '<button class="btn" type="button" data-action="close-modal">取消</button>' +
+          '<button class="btn btn-primary" type="submit">' + (isEdit ? '保存更改' : '创建用户') + '</button>' +
+        '</div>' +
+      '</form>',
+    );
+  }
+
+  /* -------------------- Actions -------------------- */
+
+  async function quickCreateDefaultExport() {
+    try {
+      var created = await apiFetch('/auth/api/links', {
+        method: 'POST',
+        body: {
+          name: '自用统一出口',
+          sourceType: 'all',
+          selectionMode: 'selected',
+          selectedNodes: [],
+          excludedNodes: [],
+        },
+      });
+      state.links.unshift(created);
+      initDraftForLink(created);
+      showToast('已创建统一出口，请在下方勾选需要导出的节点并保存', 'ok');
+      renderCurrentView();
+    } catch (err) {
+      showToast('创建失败：' + err.message, 'err');
+    }
+  }
+
+  async function saveExportDraft() {
+    var active = getActiveExportLink();
+    if (!active || !state.draft || state.savingExport) return;
+    state.savingExport = true;
+    renderCurrentView();
+
+    try {
+      var updated = await apiFetch('/auth/api/links/' + encodeURIComponent(active.id), {
+        method: 'PATCH',
+        body: {
+          selectionMode: state.draft.selectionMode,
+          selectedNodes: Array.from(state.draft.selectedNodes),
+          excludedNodes: Array.from(state.draft.excludedNodes),
+        },
+      });
+      var idx = state.links.findIndex(function (l) {
+        return l.id === updated.id;
+      });
+      if (idx >= 0) state.links[idx] = updated;
+      initDraftForLink(updated);
+      showToast('出口节点勾选已保存并立即生效', 'ok');
+    } catch (err) {
+      showToast('保存失败：' + err.message, 'err');
+    } finally {
+      state.savingExport = false;
+      renderCurrentView();
+    }
+  }
+
+  function convertSelectionMode(nextMode) {
+    if (!state.draft || state.draft.selectionMode === nextMode) return;
+    var loadedKeys = [];
+    (state.nodePool.subscriptions || []).forEach(function (sg) {
+      (sg.nodes || []).forEach(function (n) {
+        loadedKeys.push(n.key);
+      });
+    });
+
+    if (nextMode === 'all') {
+      var nextExcluded = new Set();
+      for (var i = 0; i < loadedKeys.length; i++) {
+        if (!state.draft.selectedNodes.has(loadedKeys[i])) {
+          nextExcluded.add(loadedKeys[i]);
+        }
+      }
+      state.draft.excludedNodes = nextExcluded;
+      state.draft.selectionMode = 'all';
+    } else {
+      var nextSelected = new Set();
+      for (var j = 0; j < loadedKeys.length; j++) {
+        if (!state.draft.excludedNodes.has(loadedKeys[j])) {
+          nextSelected.add(loadedKeys[j]);
+        }
+      }
+      state.draft.selectedNodes = nextSelected;
+      state.draft.selectionMode = 'selected';
+    }
+    renderCurrentView();
+  }
+
+  /* -------------------- Event Delegation -------------------- */
+
+  document.addEventListener('click', async function (e) {
+    var navBtn = e.target.closest('.nav-item[data-view]');
+    if (navBtn) {
+      switchView(navBtn.dataset.view);
+      return;
+    }
+
+    var el = e.target.closest('[data-action]');
+    if (!el) return;
+    var action = el.dataset.action;
+
+    if (action === 'close-modal') {
+      closeModal();
+      return;
+    }
+
+    if (action === 'copy-text') {
+      copyText(el.dataset.copy || '', el.dataset.copyMsg || '链接已复制');
+      return;
+    }
+
+    if (action === 'refresh-all-nodes') {
+      loadNodePool({ refresh: true });
+      return;
+    }
+
+    if (action === 'refresh-single-sub') {
+      var subName = el.dataset.subName;
+      if (subName) loadNodePool({ refresh: true, subName: subName });
+      return;
+    }
+
+    if (action === 'goto-subs') {
+      switchView('subs');
+      return;
+    }
+
+    if (action === 'open-new-export') {
+      openExportModal(null);
+      return;
+    }
+
+    if (action === 'quick-create-export') {
+      quickCreateDefaultExport();
+      return;
+    }
+
+    if (action === 'select-export-tab') {
+      var nextId = el.dataset.linkId;
+      if (!nextId || nextId === state.activeExportId) return;
+      if (isExportDirty() && !window.confirm('当前出口有未保存的节点勾选更改，切换后将丢弃未保存修改，确定继续吗？')) {
+        return;
+      }
+      var target = state.links.find(function (l) {
+        return l.id === nextId;
+      });
+      if (target) {
+        initDraftForLink(target);
+        renderCurrentView();
+      }
+      return;
+    }
+
+    if (action === 'edit-export-meta') {
+      var linkToEdit = state.links.find(function (l) {
+        return l.id === el.dataset.linkId;
+      });
+      if (linkToEdit) openExportModal(linkToEdit);
+      return;
+    }
+
+    if (action === 'toggle-export-enabled') {
+      var toggleTarget = state.links.find(function (l) {
+        return l.id === el.dataset.linkId;
+      });
+      if (!toggleTarget) return;
+      try {
+        var updated = await apiFetch('/auth/api/links/' + encodeURIComponent(toggleTarget.id), {
+          method: 'PATCH',
+          body: { enabled: !toggleTarget.enabled },
+        });
+        var idx = state.links.findIndex(function (l) {
+          return l.id === updated.id;
+        });
+        if (idx >= 0) state.links[idx] = updated;
+        showToast(updated.enabled ? '出口已启用' : '出口已停用', 'ok');
+        renderCurrentView();
+      } catch (err) {
+        showToast('操作失败：' + err.message, 'err');
+      }
+      return;
+    }
+
+    if (action === 'delete-export') {
+      var delId = el.dataset.linkId;
+      if (!delId || !window.confirm('确定删除该出口链接吗？删除后原订阅地址立即失效。')) return;
+      try {
+        await apiFetch('/auth/api/links/' + encodeURIComponent(delId), { method: 'DELETE' });
+        state.links = state.links.filter(function (l) {
+          return l.id !== delId;
+        });
+        var nextActive = getExportLinks()[0] || null;
+        initDraftForLink(nextActive);
+        showToast('出口链接已删除', 'ok');
+        renderCurrentView();
+      } catch (err) {
+        showToast('删除失败：' + err.message, 'err');
+      }
+      return;
+    }
+
+    if (action === 'set-selection-mode') {
+      convertSelectionMode(el.dataset.mode === 'all' ? 'all' : 'selected');
+      return;
+    }
+
+    if (action === 'set-group-mode') {
+      state.picker.groupMode = el.dataset.groupMode === 'flat' ? 'flat' : 'grouped';
+      renderCurrentView();
+      return;
+    }
+
+    if (action === 'set-sub-filter') {
+      state.picker.subFilter = el.dataset.subName || '__all__';
+      renderCurrentView();
+      return;
+    }
+
+    if (action === 'reset-picker-filters') {
+      state.picker.search = '';
+      state.picker.subFilter = '__all__';
+      state.picker.protoFilter = '__all__';
+      state.picker.checkedFilter = 'all';
+      renderCurrentView();
+      return;
+    }
+
+    if (action === 'toggle-node') {
+      var key = el.dataset.nodeKey;
+      if (!key || !state.draft) return;
+      setNodeChecked(key, !isNodeChecked(key));
+      renderCurrentView();
+      return;
+    }
+
+    if (action === 'toggle-sub-collapse') {
+      var cSub = el.dataset.subName;
+      if (!cSub) return;
+      state.picker.collapsedSubs[cSub] = !state.picker.collapsedSubs[cSub];
+      renderCurrentView();
+      return;
+    }
+
+    if (action === 'toggle-collapse-all') {
+      var poolSubs = state.nodePool.subscriptions || [];
+      var allCollapsed = poolSubs.length > 0 && poolSubs.every(function (s) {
+        return Boolean(state.picker.collapsedSubs[s.name]);
+      });
+      poolSubs.forEach(function (s) {
+        state.picker.collapsedSubs[s.name] = !allCollapsed;
+      });
+      renderCurrentView();
+      return;
+    }
+
+    if (action === 'batch-select') {
+      var mode = el.dataset.mode;
+      var ctx = getFilteredNodesContext();
+      if (!state.draft) return;
+      ctx.flat.forEach(function (n) {
+        if (mode === 'all') setNodeChecked(n.key, true);
+        else if (mode === 'none') setNodeChecked(n.key, false);
+        else if (mode === 'invert') setNodeChecked(n.key, !isNodeChecked(n.key));
+      });
+      renderCurrentView();
+      return;
+    }
+
+    if (action === 'discard-export-draft') {
+      var active = getActiveExportLink();
+      if (active) initDraftForLink(active);
+      renderCurrentView();
+      return;
+    }
+
+    if (action === 'save-export-draft') {
+      saveExportDraft();
+      return;
+    }
+
+    if (action === 'open-add-sub') {
+      openSubModal(null);
+      return;
+    }
+
+    if (action === 'open-edit-sub') {
+      var editName = el.dataset.subName;
+      var foundSub = state.subs.find(function (s) {
+        return s.name === editName;
+      });
+      if (foundSub) openSubModal(foundSub);
+      return;
+    }
+
+    if (action === 'switch-sub-source') {
+      var src = el.dataset.source === 'local' ? 'local' : 'remote';
+      var hidden = document.getElementById('subSourceInput');
+      var remoteField = document.getElementById('subRemoteField');
+      var localField = document.getElementById('subLocalField');
+      if (hidden) hidden.value = src;
+      if (remoteField) remoteField.classList.toggle('hidden', src !== 'remote');
+      if (localField) localField.classList.toggle('hidden', src !== 'local');
+      var segBtns = el.parentNode.querySelectorAll('.segment-btn');
+      segBtns.forEach(function (btn) {
+        btn.classList.toggle('active', btn.dataset.source === src);
+      });
+      return;
+    }
+
+    if (action === 'fill-ua') {
+      var uaInput = document.getElementById('subUaInput');
+      if (uaInput) uaInput.value = el.dataset.ua || '';
+      return;
+    }
+
+    if (action === 'delete-sub') {
+      var delSubName = el.dataset.subName;
+      var subObj = state.subs.find(function (s) {
+        return s.name === delSubName;
+      });
+      var label = (subObj && (subObj.displayName || subObj.name)) || delSubName;
+      if (!window.confirm('确定从储备池删除订阅“' + label + '”吗？')) return;
+      try {
+        await apiFetch('/api/sub/' + encodeURIComponent(delSubName), { method: 'DELETE' });
+        state.subs = state.subs.filter(function (s) {
+          return s.name !== delSubName;
+        });
+        state.nodePool.subscriptions = (state.nodePool.subscriptions || []).filter(function (s) {
+          return s.name !== delSubName;
+        });
+        state.nodePool.totalNodes = state.nodePool.subscriptions.reduce(function (sum, s) {
+          return sum + (s.nodeCount || 0);
+        }, 0);
+        showToast('订阅已删除', 'ok');
+        renderCurrentView();
+      } catch (err) {
+        showToast('删除失败：' + err.message, 'err');
+      }
+      return;
+    }
+
+    if (action === 'preview-sub-nodes') {
+      openPreviewSubModal(el.dataset.subName);
+      return;
+    }
+
+    if (action === 'refresh-preview-sub') {
+      var pName = el.dataset.subName;
+      await loadNodePool({ refresh: true, subName: pName });
+      openPreviewSubModal(pName);
+      return;
+    }
+
+    if (action === 'pick-sub-in-export') {
+      closeModal();
+      state.picker.subFilter = el.dataset.subName || '__all__';
+      switchView('export');
+      return;
+    }
+
+    if (action === 'rotate-subkey') {
+      if (!window.confirm('重置专属订阅密钥后，原有的 /u/<密钥>/... 链接会全部失效，确定继续吗？')) return;
+      try {
+        var res = await apiFetch('/auth/api/me/sub-key/rotate', { method: 'POST' });
+        if (res && res.user) state.user = res.user;
+        showToast('专属订阅密钥已重置', 'ok');
+        renderCurrentView();
+      } catch (err) {
+        showToast('操作失败：' + err.message, 'err');
+      }
+      return;
+    }
+
+    if (action === 'reload-admin-users') {
+      loadAdminUsers();
+      return;
+    }
+
+    if (action === 'open-create-user') {
+      openUserModal(null);
+      return;
+    }
+
+    if (action === 'open-edit-user') {
+      var uEdit = state.adminUsers.find(function (u) {
+        return u.id === el.dataset.userId;
+      });
+      if (uEdit) openUserModal(uEdit);
+      return;
+    }
+
+    if (action === 'admin-rotate-key') {
+      if (!window.confirm('确定重置该用户的订阅密钥吗？')) return;
+      try {
+        await apiFetch('/auth/api/admin/users/' + encodeURIComponent(el.dataset.userId), {
+          method: 'PATCH',
+          body: { rotateSubKey: true },
+        });
+        showToast('密钥已重置', 'ok');
+        loadAdminUsers();
+      } catch (err) {
+        showToast('操作失败：' + err.message, 'err');
+      }
+      return;
+    }
+
+    if (action === 'admin-toggle-disable') {
+      var uTgt = state.adminUsers.find(function (u) {
+        return u.id === el.dataset.userId;
+      });
+      if (!uTgt) return;
+      try {
+        await apiFetch('/auth/api/admin/users/' + encodeURIComponent(uTgt.id), {
+          method: 'PATCH',
+          body: { disabled: !uTgt.disabled },
+        });
+        showToast(uTgt.disabled ? '账号已启用' : '账号已禁用', 'ok');
+        loadAdminUsers();
+      } catch (err) {
+        showToast('操作失败：' + err.message, 'err');
+      }
+      return;
+    }
+
+    if (action === 'admin-delete-user') {
+      var uDel = state.adminUsers.find(function (u) {
+        return u.id === el.dataset.userId;
+      });
+      if (!uDel) return;
+      if (!window.confirm('确定删除用户 ' + uDel.username + ' 及其所有数据吗？该操作不可恢复。')) return;
+      try {
+        await apiFetch('/auth/api/admin/users/' + encodeURIComponent(uDel.id), { method: 'DELETE' });
+        showToast('用户已删除', 'ok');
+        loadAdminUsers();
+      } catch (err) {
+        showToast('删除失败：' + err.message, 'err');
+      }
+    }
+  });
+
+  document.addEventListener('change', function (e) {
+    var target = e.target;
+    if (target.id === 'pickerProtoSelect') {
+      state.picker.protoFilter = target.value;
+      renderCurrentView();
+      return;
+    }
+    if (target.id === 'pickerCheckedSelect') {
+      state.picker.checkedFilter = target.value;
+      renderCurrentView();
+      return;
+    }
+    if (target.dataset && target.dataset.action === 'toggle-sub-group') {
+      var subName = target.dataset.subName;
+      var checked = target.checked;
+      var ctx = getFilteredNodesContext();
+      var grp = ctx.groups.find(function (g) {
+        return g.sub.name === subName;
+      });
+      if (grp) {
+        grp.nodes.forEach(function (n) {
+          setNodeChecked(n.key, checked);
+        });
+        renderCurrentView();
+      }
+    }
+  });
+
+  document.addEventListener('input', function (e) {
+    var target = e.target;
+    if (target.id === 'pickerSearchInput') {
+      var pos = target.selectionStart;
+      state.picker.search = target.value;
+      renderCurrentView();
+      var nextInput = document.getElementById('pickerSearchInput');
+      if (nextInput) {
+        nextInput.focus();
+        if (typeof pos === 'number') nextInput.setSelectionRange(pos, pos);
+      }
+      return;
+    }
+    if (target.id === 'subsSearchInput') {
+      var sPos = target.selectionStart;
+      state.subsSearch = target.value;
+      renderCurrentView();
+      var nextSubInput = document.getElementById('subsSearchInput');
+      if (nextSubInput) {
+        nextSubInput.focus();
+        if (typeof sPos === 'number') nextSubInput.setSelectionRange(sPos, sPos);
+      }
+    }
+  });
+
+  document.addEventListener('submit', async function (e) {
+    var form = e.target;
+
+    if (form.id === 'exportLinkForm') {
+      e.preventDefault();
+      var fd = new FormData(form);
+      var linkId = String(fd.get('linkId') || '').trim();
+      var expRaw = String(fd.get('expiresAt') || '').trim();
+      var expiresAt = expRaw ? new Date(expRaw).getTime() : null;
+      var payload = {
+        name: String(fd.get('name') || '').trim(),
+        target: String(fd.get('target') || '').trim(),
+        expiresAt: expiresAt,
+      };
+
+      try {
+        if (!linkId) {
+          payload.sourceType = 'all';
+          payload.selectionMode = String(fd.get('selectionMode') || 'selected');
+          var created = await apiFetch('/auth/api/links', { method: 'POST', body: payload });
+          state.links.unshift(created);
+          initDraftForLink(created);
+          closeModal();
+          showToast('统一出口创建成功', 'ok');
+          renderCurrentView();
+        } else {
+          if (fd.get('rotateToken')) payload.rotateToken = true;
+          var updated = await apiFetch('/auth/api/links/' + encodeURIComponent(linkId), {
+            method: 'PATCH',
+            body: payload,
+          });
+          var idx = state.links.findIndex(function (l) {
+            return l.id === updated.id;
+          });
+          if (idx >= 0) state.links[idx] = updated;
+          closeModal();
+          showToast('出口配置已更新', 'ok');
+          renderCurrentView();
+        }
+      } catch (err) {
+        showToast('保存失败：' + err.message, 'err');
+      }
+      return;
+    }
+
+    if (form.id === 'subForm') {
+      e.preventDefault();
+      var sfd = new FormData(form);
+      var origName = String(sfd.get('origName') || '').trim();
+      var source = String(sfd.get('source') || 'remote');
+      var displayName = String(sfd.get('displayName') || '').trim();
+      var slugRaw = String(sfd.get('slugName') || '').trim();
+      var url = String(sfd.get('url') || '').trim();
+      var content = String(sfd.get('content') || '');
+      var ua = String(sfd.get('ua') || '').trim();
+      var proxy = String(sfd.get('proxy') || '').trim();
+      var subUserinfo = String(sfd.get('subUserinfo') || '').trim();
+      var passThroughUA = Boolean(sfd.get('passThroughUA'));
+
+      if (!displayName) {
+        showToast('请输入订阅名称', 'err');
+        return;
+      }
+      if (source === 'remote' && !url) {
+        showToast('请输入远程订阅链接', 'err');
+        return;
+      }
+      if (source === 'local' && !content.trim()) {
+        showToast('请输入本地节点内容', 'err');
+        return;
+      }
+
+      var finalSlug = origName ? slugRaw || origName : generateSubSlug(displayName);
+      if (!finalSlug || finalSlug.indexOf('/') !== -1 || finalSlug.indexOf('::') !== -1) {
+        showToast('内部标识不能为空，且不能包含 / 或 ::', 'err');
+        return;
+      }
+
+      try {
+        var subPayload = {
+          name: finalSlug,
+          displayName: displayName,
+          source: source,
+          url: source === 'remote' ? url : '',
+          content: source === 'local' ? content : '',
+          ua: ua,
+          proxy: proxy,
+          subUserinfo: subUserinfo,
+          passThroughUA: passThroughUA,
+          process: [],
+        };
+
+        var savedSub;
+        if (origName) {
+          savedSub = await apiFetch('/api/sub/' + encodeURIComponent(origName), {
+            method: 'PATCH',
+            body: subPayload,
+          });
+          // Reload links in case slug rename migrated node keys on server
+          if (origName !== savedSub.name) {
+            state.links = await apiFetch('/auth/api/links');
+            var active = getActiveExportLink();
+            if (active) initDraftForLink(active);
+            state.nodePool.subscriptions = (state.nodePool.subscriptions || []).filter(function (s) {
+              return s.name !== origName;
+            });
+            delete state.flows[origName];
+          }
+          var existingIdx = state.subs.findIndex(function (s) {
+            return s.name === origName;
+          });
+          if (existingIdx >= 0) state.subs[existingIdx] = savedSub;
+        } else {
+          savedSub = await apiFetch('/api/subs', { method: 'POST', body: subPayload });
+          state.subs.push(savedSub);
+        }
+
+        closeModal();
+        showToast('订阅已保存，正在拉取节点…', 'info');
+        renderCurrentView();
+
+        var refreshed = await loadNodePool({ refresh: true, subName: savedSub.name });
+        loadFlowForSub(savedSub);
+        if (refreshed && refreshed.subscriptions && refreshed.subscriptions[0]) {
+          var sRes = refreshed.subscriptions[0];
+          if (sRes.status === 'ok') {
+            showToast('订阅“' + displayName + '”解析完成，共 ' + sRes.nodeCount + ' 个节点', 'ok');
+          }
+        }
+      } catch (err) {
+        showToast('保存订阅失败：' + err.message, 'err');
+      }
+      return;
+    }
+
+    if (form.id === 'passwordForm') {
+      e.preventDefault();
+      var pfd = new FormData(form);
+      var currentPassword = String(pfd.get('currentPassword') || '');
+      var newPassword = String(pfd.get('newPassword') || '');
+      var confirmPassword = String(pfd.get('confirmPassword') || '');
+      if (newPassword !== confirmPassword) {
+        showToast('两次输入的新密码不一致', 'err');
+        return;
+      }
+      try {
+        await apiFetch('/auth/api/me/password', {
+          method: 'POST',
+          body: { currentPassword: currentPassword, newPassword: newPassword },
+        });
+        form.reset();
+        showToast('密码已修改', 'ok');
+      } catch (err) {
+        showToast('修改失败：' + err.message, 'err');
+      }
+      return;
+    }
+
+    if (form.id === 'adminUserForm') {
+      e.preventDefault();
+      var ufd = new FormData(form);
+      var userId = String(ufd.get('userId') || '').trim();
+      var uDisplay = String(ufd.get('displayName') || '').trim();
+      var uPass = String(ufd.get('password') || '');
+      try {
+        if (!userId) {
+          await apiFetch('/auth/api/admin/users', {
+            method: 'POST',
+            body: {
+              username: String(ufd.get('username') || '').trim(),
+              displayName: uDisplay,
+              password: uPass,
+            },
+          });
+          showToast('用户创建成功', 'ok');
+        } else {
+          var patch = { displayName: uDisplay };
+          if (uPass) patch.password = uPass;
+          await apiFetch('/auth/api/admin/users/' + encodeURIComponent(userId), {
+            method: 'PATCH',
+            body: patch,
+          });
+          showToast('用户信息已更新', 'ok');
+        }
+        closeModal();
+        loadAdminUsers();
+      } catch (err) {
+        showToast('保存失败：' + err.message, 'err');
+      }
+    }
+  });
+
+  dom.modalRoot.addEventListener('click', function (e) {
+    if (e.target === dom.modalRoot) closeModal();
+  });
+
+  dom.mobileMenuBtn.addEventListener('click', openSidebarMobile);
+  dom.sidebarCloseBtn.addEventListener('click', closeSidebarMobile);
+  dom.sidebarBackdrop.addEventListener('click', closeSidebarMobile);
+
+  dom.themeToggleBtn.addEventListener('click', function () {
+    var order = ['auto', 'light', 'dark'];
+    var next = order[(order.indexOf(state.theme) + 1) % order.length];
+    applyTheme(next);
+  });
+
+  dom.logoutBtn.addEventListener('click', function () {
+    if (isExportDirty() && !window.confirm('当前出口有未保存的勾选更改，确定退出登录吗？')) return;
+    fetch('/auth/api/logout', { method: 'POST', credentials: 'same-origin' }).finally(function () {
+      location.replace('/auth/login');
+    });
+  });
+
+  window.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && !dom.modalRoot.classList.contains('hidden')) {
+      closeModal();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      if (state.view === 'export' && isExportDirty()) {
+        e.preventDefault();
+        saveExportDraft();
+      }
+    }
+  });
+
+  window.addEventListener('beforeunload', function (e) {
+    if (isExportDirty()) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+
+  /* -------------------- Bootstrap -------------------- */
+
+  applyTheme(state.theme);
+  updateShellChrome();
+
+  loadCoreData()
+    .then(function () {
+      renderCurrentView();
+      if (state.subs.length > 0) {
+        loadNodePool({ refresh: false });
+      }
+    })
+    .catch(function (err) {
+      dom.mainContent.innerHTML =
+        '<div class="card" style="color:var(--danger);">初始化失败：' + escapeHtml(err.message || err) + '</div>';
+    });
+})();

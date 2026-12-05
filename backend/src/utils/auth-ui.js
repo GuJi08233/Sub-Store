@@ -989,6 +989,19 @@ export function injectFrontendAuthBootstrap(html, user) {
         subKey: user.subKey,
     };
 
+    if (
+        typeof html === 'string' &&
+        html.includes('data-sub-store-console="native"')
+    ) {
+        const nativeScript = `<script>window.__SUB_STORE_AUTH__ = ${safeJsonForScript(
+            authData,
+        )};</script>`;
+        if (/<head[^>]*>/i.test(html)) {
+            return html.replace(/<head([^>]*)>/i, `<head$1>${nativeScript}`);
+        }
+        return `${nativeScript}${html}`;
+    }
+
     const bootstrapScript = `<script>
 (function () {
   var auth = ${safeJsonForScript(authData)};

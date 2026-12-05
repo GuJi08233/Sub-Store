@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-sub-store-console="native">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sub-Store · 统一出口与订阅控制台</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <div id="appRoot" class="app-shell">
+    <aside id="sidebar" class="sidebar" aria-label="主导航">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span class="brand-badge">S</span>
+          <div class="brand-text">
+            <span class="brand-title">Sub-Store</span>
+            <span class="brand-sub">统一出口工作台</span>
+          </div>
+        </div>
+        <button id="sidebarCloseBtn" class="icon-btn mobile-only" type="button" aria-label="关闭菜单">✕</button>
+      </div>
+
+      <nav class="nav-list" id="navList">
+        <button class="nav-item active" type="button" data-view="export">
+          <span class="nav-icon">◈</span>
+          <span class="nav-label">统一出口</span>
+          <span class="nav-count" id="navExportCount">0</span>
+        </button>
+        <button class="nav-item" type="button" data-view="subs">
+          <span class="nav-icon">☰</span>
+          <span class="nav-label">订阅储备池</span>
+          <span class="nav-count" id="navSubsCount">0</span>
+        </button>
+        <button class="nav-item" type="button" data-view="account">
+          <span class="nav-icon">◎</span>
+          <span class="nav-label">账户与安全</span>
+        </button>
+        <button class="nav-item hidden" type="button" data-view="admin" id="navAdminBtn">
+          <span class="nav-icon">❖</span>
+          <span class="nav-label">用户管理</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="themeToggleBtn" class="theme-btn" type="button" title="切换主题">
+          <span id="themeIcon">◐</span>
+          <span id="themeLabel">主题：自动</span>
+        </button>
+
+        <div class="user-card">
+          <div class="user-avatar" id="userAvatar">U</div>
+          <div class="user-meta">
+            <div class="user-name-row">
+              <span class="user-name" id="sidebarUserName">加载中</span>
+              <span class="role-badge hidden" id="sidebarRoleBadge">管理员</span>
+            </div>
+            <div class="user-sub" id="sidebarUsername">-</div>
+          </div>
+          <button id="logoutBtn" class="icon-btn danger-text" type="button" title="退出登录" aria-label="退出登录">⎋</button>
+        </div>
+      </div>
+    </aside>
+
+    <div id="sidebarBackdrop" class="sidebar-backdrop hidden"></div>
+
+    <div class="main-wrap">
+      <header class="mobile-topbar mobile-only">
+        <button id="mobileMenuBtn" class="icon-btn" type="button" aria-label="打开菜单">☰</button>
+        <span class="mobile-title" id="mobileViewTitle">统一出口</span>
+        <span class="mobile-user-pill" id="mobileUserPill">-</span>
+      </header>
+
+      <main id="mainContent" class="main-content">
+        <div class="loading-box">正在加载工作台…</div>
+      </main>
+    </div>
+  </div>
+
+  <div id="modalRoot" class="modal-backdrop hidden" role="dialog" aria-modal="true"></div>
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+</body>
+</html>

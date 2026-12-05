@@ -134,6 +134,69 @@ function buildContentDisposition(displayName) {
     )}`;
 }
 
+function isTruthyFlag(val) {
+    return ['1', 'true', 'yes', 'on'].includes(
+        String(val || '')
+            .trim()
+            .toLowerCase(),
+    );
+}
+
+function assignNodeKeys(subName, proxies) {
+    const counts = new Map();
+    const result = [];
+    for (const proxy of Array.isArray(proxies) ? proxies : []) {
+        const baseName = String(proxy?.name ?? '');
+        const count = (counts.get(baseName) || 0) + 1;
+        counts.set(baseName, count);
+        const key =
+            count === 1
+                ? `${subName}::${baseName}`
+                : `${subName}::${baseName}#${count}`;
+        result.push({ key, proxy });
+    }
+    return result;
+}
+
+function extractSubNamesFromNodeKeys(keys) {
+    const names = new Set();
+    for (const key of keys) {
+        if (typeof key !== 'string') continue;
+        const idx = key.indexOf('::');
+        if (idx > 0) {
+            names.add(key.slice(0, idx));
+        }
+    }
+    return names;
+}
+
+async function fetchSubscriptionProxies(
+    sub,
+    { noCache = false, proxy, ua, noFlow = true } = {},
+) {
+    if (!sub || !sub.name) return [];
+    if (
+        sub.source === 'local' &&
+        !['localFirst', 'remoteFirst'].includes(sub.mergeSources) &&
+        !String(sub.content || '').trim()
+    ) {
+        return [];
+    }
+
+    const proxies = await produceArtifact({
+        type: 'subscription',
+        name: sub.name,
+        platform: 'JSON',
+        produceType: 'internal',
+        noCache,
+        proxy,
+        ua: sub.passThroughUA ? ua : undefined,
+        noFlow,
+        ignoreFailedRemoteSub: false,
+    });
+    return Array.isArray(proxies) ? proxies : [];
+}
+
 async function handleUnifiedSubscription(req, res, next) {
     const resolved = resolveCustomLinkByToken(req.params.token, {
         recordAccess: true,
@@ -164,40 +227,102 @@ async function handleUnifiedSubscription(req, res, next) {
 
         return runWithUserContext(owner.id, async () => {
             try {
-                const allSubs = $.read(SUBS_KEY) || [];
-                const subNames = Array.isArray(allSubs)
-                    ? allSubs.map((s) => s.name).filter(Boolean)
-                    : [];
+                const prettyYaml =
+                    mergedQuery.prettyYaml ?? mergedQuery['pretty-yaml'];
+                const produceOpts = {
+                    'include-unsupported-proxy':
+                        mergedQuery.includeUnsupportedProxy,
+                    prettyYaml,
+                };
 
-                let output;
-                if (subNames.length === 0) {
-                    output = ProxyUtils.produce([], platform);
+                const selectionMode =
+                    link.selectionMode === 'selected' ? 'selected' : 'all';
+                const selectedSet = new Set(
+                    Array.isArray(link.selectedNodes) ? link.selectedNodes : [],
+                );
+                const excludedSet = new Set(
+                    Array.isArray(link.excludedNodes) ? link.excludedNodes : [],
+                );
+
+                const rawSubs = $.read(SUBS_KEY);
+                const allSubs = Array.isArray(rawSubs) ? rawSubs : [];
+
+                let targetSubs;
+                if (selectionMode === 'selected') {
+                    if (selectedSet.size === 0) {
+                        targetSubs = [];
+                    } else {
+                        const neededSubNames =
+                            extractSubNamesFromNodeKeys(selectedSet);
+                        targetSubs = allSubs.filter(
+                            (s) => s?.name && neededSubNames.has(s.name),
+                        );
+                    }
                 } else {
-                    const prettyYaml =
-                        mergedQuery.prettyYaml ?? mergedQuery['pretty-yaml'];
-                    output = await produceArtifact({
-                        type: 'collection',
-                        collection: {
-                            name: link.name || 'unified',
-                            subscriptions: subNames,
-                            process: [],
-                            ignoreFailedRemoteSub: true,
-                        },
-                        platform,
-                        ignoreFailedRemoteSub:
-                            mergedQuery.ignoreFailedRemoteSub ?? true,
-                        produceType: mergedQuery.produceType,
-                        produceOpts: {
-                            'include-unsupported-proxy':
-                                mergedQuery.includeUnsupportedProxy,
-                            prettyYaml,
-                        },
-                        proxy: mergedQuery.proxy,
-                        noCache: mergedQuery.noCache,
-                        noFlow: mergedQuery.noFlow,
-                        ua: req.headers['user-agent'] || req.headers['User-Agent'],
-                    });
+                    targetSubs = allSubs.filter((s) => Boolean(s?.name));
                 }
+
+                const strictSubError =
+                    mergedQuery.ignoreFailedRemoteSub === false ||
+                    mergedQuery.ignoreFailedRemoteSub === 'false';
+                const reqUa =
+                    req.headers['user-agent'] || req.headers['User-Agent'];
+
+                let filteredProxies = [];
+                if (targetSubs.length > 0) {
+                    const perSubResults = await Promise.all(
+                        targetSubs.map(async (sub) => {
+                            try {
+                                const proxies = await fetchSubscriptionProxies(
+                                    sub,
+                                    {
+                                        noCache: isTruthyFlag(
+                                            mergedQuery.noCache,
+                                        ),
+                                        proxy: mergedQuery.proxy,
+                                        ua: reqUa,
+                                        noFlow:
+                                            mergedQuery.noFlow !== undefined
+                                                ? isTruthyFlag(
+                                                      mergedQuery.noFlow,
+                                                  )
+                                                : true,
+                                    },
+                                );
+                                return assignNodeKeys(sub.name, proxies);
+                            } catch (err) {
+                                if (strictSubError) {
+                                    throw err;
+                                }
+                                $.error(
+                                    `统一订阅忽略子订阅 ${sub.name} 拉取失败: ${
+                                        err?.message ?? err
+                                    }`,
+                                );
+                                return [];
+                            }
+                        }),
+                    );
+
+                    for (const items of perSubResults) {
+                        for (const { key, proxy } of items) {
+                            const keep =
+                                selectionMode === 'selected'
+                                    ? selectedSet.has(key)
+                                    : !excludedSet.has(key);
+                            if (keep) {
+                                filteredProxies.push(proxy);
+                            }
+                        }
+                    }
+                }
+
+                const output = ProxyUtils.produce(
+                    filteredProxies,
+                    platform,
+                    mergedQuery.produceType,
+                    produceOpts,
+                );
 
                 const body =
                     typeof output === 'string'
@@ -413,6 +538,94 @@ export default function registerAuthRoutes($app) {
         } catch (err) {
             sendAuthError(res, err);
         }
+    });
+
+    // Node pool across user's subscriptions
+    $app.get('/auth/api/nodes', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        const user = requireSession(req, res);
+        if (!user) return;
+
+        const refresh =
+            isTruthyFlag(req.query?.refresh) ||
+            isTruthyFlag(req.query?.noCache);
+        const targetSub = String(req.query?.sub || '').trim();
+        const reqUa = req.headers['user-agent'] || req.headers['User-Agent'];
+
+        return runWithUserContext(user.id, async () => {
+            try {
+                const rawSubs = $.read(SUBS_KEY);
+                const allSubs = Array.isArray(rawSubs) ? rawSubs : [];
+                const targetSubs = targetSub
+                    ? allSubs.filter((s) => s?.name === targetSub)
+                    : allSubs.filter((s) => Boolean(s?.name));
+
+                const subscriptions = await Promise.all(
+                    targetSubs.map(async (sub) => {
+                        try {
+                            const proxies = await fetchSubscriptionProxies(
+                                sub,
+                                {
+                                    noCache: refresh,
+                                    ua: reqUa,
+                                    noFlow: true,
+                                },
+                            );
+                            const keyed = assignNodeKeys(sub.name, proxies);
+                            const nodes = keyed.map(({ key, proxy }) => ({
+                                key,
+                                subName: sub.name,
+                                subDisplayName: sub.displayName || sub.name,
+                                name: String(proxy?.name ?? ''),
+                                type: String(proxy?.type || 'unknown'),
+                                server: String(proxy?.server || ''),
+                                port: proxy?.port ?? '',
+                                network: String(proxy?.network || ''),
+                                tls: Boolean(
+                                    proxy?.tls ||
+                                        proxy?.['reality-opts'] ||
+                                        proxy?.sni,
+                                ),
+                                udp: Boolean(proxy?.udp),
+                            }));
+                            return {
+                                name: sub.name,
+                                displayName: sub.displayName || sub.name,
+                                source: sub.source || 'remote',
+                                url: sub.url || '',
+                                status: 'ok',
+                                error: null,
+                                nodeCount: nodes.length,
+                                nodes,
+                            };
+                        } catch (err) {
+                            return {
+                                name: sub.name,
+                                displayName: sub.displayName || sub.name,
+                                source: sub.source || 'remote',
+                                url: sub.url || '',
+                                status: 'error',
+                                error: String(err?.message ?? err),
+                                nodeCount: 0,
+                                nodes: [],
+                            };
+                        }
+                    }),
+                );
+
+                const totalNodes = subscriptions.reduce(
+                    (sum, item) => sum + item.nodeCount,
+                    0,
+                );
+                success(res, {
+                    fetchedAt: Date.now(),
+                    totalNodes,
+                    subscriptions,
+                });
+            } catch (err) {
+                sendAuthError(res, err);
+            }
+        });
     });
 
     // Unified subscription link management

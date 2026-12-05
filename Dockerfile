@@ -12,23 +12,13 @@ RUN cd /app/backend && pnpm install --frozen-lockfile
 COPY backend /app/backend
 RUN cd /app/backend && pnpm bundle:esbuild
 
-FROM alpine:3.21 AS frontend-downloader
-ARG FRONTEND_RELEASE_URL=https://github.com/sub-store-org/Sub-Store-Front-End/releases/latest/download/dist.zip
-RUN apk add --no-cache curl unzip \
-    && curl -fsSL "$FRONTEND_RELEASE_URL" -o /tmp/dist.zip \
-    && mkdir -p /tmp/fe \
-    && unzip -q /tmp/dist.zip -d /tmp/fe \
-    && if [ -f /tmp/fe/dist/index.html ]; then mv /tmp/fe/dist /frontend; else mv /tmp/fe /frontend; fi \
-    && test -f /frontend/index.html \
-    && rm -rf /tmp/dist.zip /tmp/fe
-
 FROM node:24-alpine
 WORKDIR /opt/app
 
 RUN apk add --no-cache tzdata && mkdir -p /opt/app/data
 
 COPY --from=backend-builder /app/backend/dist/sub-store.bundle.js /opt/app/sub-store.bundle.js
-COPY --from=frontend-downloader /frontend /opt/app/frontend
+COPY frontend /opt/app/frontend
 
 ENV NODE_ENV=production \
     SUB_STORE_AUTH_ENABLED=true \

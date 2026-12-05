@@ -15,6 +15,7 @@ import { findShareToken } from '@/restful/token';
 
 export const SESSION_COOKIE_NAME = 'sub_store_session';
 export const VALID_LINK_SOURCE_TYPES = ['all', 'sub', 'col', 'file'];
+export const VALID_SELECTION_MODES = ['all', 'selected'];
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{2,32}$/;
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -88,7 +89,14 @@ function normalizeAuthData(raw) {
                 ? raw.sessionSecret
                 : base.sessionSecret,
         users: Array.isArray(raw.users) ? raw.users : [],
-        customLinks: Array.isArray(raw.customLinks) ? raw.customLinks : [],
+        customLinks: Array.isArray(raw.customLinks)
+            ? raw.customLinks.map((link) => ({
+                  ...link,
+                  selectionMode: normalizeSelectionMode(link?.selectionMode),
+                  selectedNodes: normalizeNodeKeyList(link?.selectedNodes),
+                  excludedNodes: normalizeNodeKeyList(link?.excludedNodes),
+              }))
+            : [],
     };
 }
 
@@ -607,6 +615,38 @@ function normalizeLinkQuery(query) {
         .replace(/^\?+/, '');
 }
 
+function normalizeSelectionMode(mode, { strict = false } = {}) {
+    if (mode == null || mode === '') {
+        return 'all';
+    }
+    if (VALID_SELECTION_MODES.includes(mode)) {
+        return mode;
+    }
+    if (strict) {
+        throw makeHttpError(
+            400,
+            'INVALID_SELECTION_MODE',
+            '不支持的节点筛选模式',
+        );
+    }
+    return 'all';
+}
+
+function normalizeNodeKeyList(list) {
+    if (!Array.isArray(list)) {
+        return [];
+    }
+    const seen = new Set();
+    const result = [];
+    for (const item of list) {
+        const key = String(item ?? '').trim();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        result.push(key);
+    }
+    return result;
+}
+
 function validateLinkSource(sourceType, sourceName) {
     if (!VALID_LINK_SOURCE_TYPES.includes(sourceType)) {
         throw makeHttpError(400, 'INVALID_SOURCE_TYPE', '不支持的订阅源类型');
@@ -630,7 +670,17 @@ export function listCustomLinks(userId) {
 
 export function createCustomLink(
     userId,
-    { name, sourceType = 'all', sourceName = '', target = '', query = '', expiresAt = null } = {},
+    {
+        name,
+        sourceType = 'all',
+        sourceName = '',
+        target = '',
+        query = '',
+        expiresAt = null,
+        selectionMode = 'all',
+        selectedNodes = [],
+        excludedNodes = [],
+    } = {},
 ) {
     const auth = loadAuthData();
     const owner = auth.users.find((u) => u.id === userId && !u.disabled);
@@ -639,6 +689,11 @@ export function createCustomLink(
     }
 
     const validatedSource = validateLinkSource(sourceType, sourceName);
+    const normalizedMode = normalizeSelectionMode(selectionMode, {
+        strict: true,
+    });
+    const normalizedSelected = normalizeNodeKeyList(selectedNodes);
+    const normalizedExcluded = normalizeNodeKeyList(excludedNodes);
     const cleanName = String(name || '').trim() || (
         validatedSource.sourceType === 'all'
             ? '全部订阅聚合'
@@ -654,6 +709,9 @@ export function createCustomLink(
         sourceName: validatedSource.sourceName,
         target: String(target || '').trim(),
         query: normalizeLinkQuery(query),
+        selectionMode: normalizedMode,
+        selectedNodes: normalizedSelected,
+        excludedNodes: normalizedExcluded,
         enabled: true,
         expiresAt: normalizeExpiresAt(expiresAt),
         accessCount: 0,
@@ -700,6 +758,17 @@ export function updateCustomLink(userId, linkId, patch = {}) {
     if (patch.query !== undefined) {
         link.query = normalizeLinkQuery(patch.query);
     }
+    if (patch.selectionMode !== undefined) {
+        link.selectionMode = normalizeSelectionMode(patch.selectionMode, {
+            strict: true,
+        });
+    }
+    if (patch.selectedNodes !== undefined) {
+        link.selectedNodes = normalizeNodeKeyList(patch.selectedNodes);
+    }
+    if (patch.excludedNodes !== undefined) {
+        link.excludedNodes = normalizeNodeKeyList(patch.excludedNodes);
+    }
     if (typeof patch.enabled === 'boolean') {
         link.enabled = patch.enabled;
     }
@@ -713,6 +782,66 @@ export function updateCustomLink(userId, linkId, patch = {}) {
     link.updatedAt = Date.now();
     persistAuthData(auth);
     return { ...link };
+}
+
+export function renameSubInCustomLinks(userId, oldSubName, newSubName) {
+    if (
+        !userId ||
+        typeof oldSubName !== 'string' ||
+        typeof newSubName !== 'string' ||
+        !oldSubName ||
+        !newSubName ||
+        oldSubName === newSubName
+    ) {
+        return;
+    }
+    const auth = loadAuthData();
+    const oldPrefix = `${oldSubName}::`;
+    const newPrefix = `${newSubName}::`;
+    let changed = false;
+
+    for (const link of auth.customLinks) {
+        if (link.userId !== userId) continue;
+
+        if (Array.isArray(link.selectedNodes)) {
+            let listChanged = false;
+            const nextSelected = link.selectedNodes.map((key) => {
+                if (typeof key === 'string' && key.startsWith(oldPrefix)) {
+                    listChanged = true;
+                    return `${newPrefix}${key.slice(oldPrefix.length)}`;
+                }
+                return key;
+            });
+            if (listChanged) {
+                link.selectedNodes = normalizeNodeKeyList(nextSelected);
+                changed = true;
+            }
+        }
+
+        if (Array.isArray(link.excludedNodes)) {
+            let listChanged = false;
+            const nextExcluded = link.excludedNodes.map((key) => {
+                if (typeof key === 'string' && key.startsWith(oldPrefix)) {
+                    listChanged = true;
+                    return `${newPrefix}${key.slice(oldPrefix.length)}`;
+                }
+                return key;
+            });
+            if (listChanged) {
+                link.excludedNodes = normalizeNodeKeyList(nextExcluded);
+                changed = true;
+            }
+        }
+
+        if (link.sourceType === 'sub' && link.sourceName === oldSubName) {
+            link.sourceName = newSubName;
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        persistAuthData(auth);
+    }
 }
 
 export function deleteCustomLink(userId, linkId) {

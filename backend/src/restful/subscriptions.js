@@ -28,6 +28,8 @@ import $ from '@/core/app';
 import { formatDateTime } from '@/utils';
 import { maskAgeSecretInUrl, normalizeAgePublicKeyConfig } from '@/utils/age';
 import { normalizeEditorLanguageConfig } from '@/utils/editor-language';
+import { getCurrentUserContext } from '@/utils/user-store';
+import { isAuthEnabled, renameSubInCustomLinks } from '@/utils/auth';
 
 if (!$.read(SUBS_KEY)) $.write({}, SUBS_KEY);
 
@@ -343,6 +345,12 @@ function updateSubscription(req, res) {
             $.write(allCols, COLLECTIONS_KEY);
             $.write(allArtifacts, ARTIFACTS_KEY);
             $.write(allFiles, FILES_KEY);
+            if (isAuthEnabled()) {
+                const ctx = getCurrentUserContext();
+                if (ctx?.userId) {
+                    renameSubInCustomLinks(ctx.userId, name, sub.name);
+                }
+            }
         }
         updateByName(allSubs, name, newSub);
         $.write(allSubs, SUBS_KEY);

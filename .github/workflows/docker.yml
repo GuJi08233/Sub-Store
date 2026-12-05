@@ -6,11 +6,6 @@ permissions:
 
 on:
   workflow_dispatch:
-    inputs:
-      frontend_release_url:
-        description: "Optional custom Sub-Store-Front-End dist.zip URL"
-        required: false
-        default: ""
   push:
     branches:
       - master
@@ -84,7 +79,5 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            ${{ inputs.frontend_release_url != '' && format('FRONTEND_RELEASE_URL={0}', inputs.frontend_release_url) || '' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
