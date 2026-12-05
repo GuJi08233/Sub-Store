@@ -158,6 +158,10 @@ function assignNodeKeys(subName, proxies) {
     return result;
 }
 
+function getSubNodePrefix(sub) {
+    return typeof sub?.nodePrefix === 'string' ? sub.nodePrefix : '';
+}
+
 function extractSubNamesFromNodeKeys(keys) {
     const names = new Set();
     for (const key of keys) {
@@ -289,7 +293,10 @@ async function handleUnifiedSubscription(req, res, next) {
                                                 : true,
                                     },
                                 );
-                                return assignNodeKeys(sub.name, proxies);
+                                return {
+                                    prefix: getSubNodePrefix(sub),
+                                    items: assignNodeKeys(sub.name, proxies),
+                                };
                             } catch (err) {
                                 if (strictSubError) {
                                     throw err;
@@ -299,19 +306,28 @@ async function handleUnifiedSubscription(req, res, next) {
                                         err?.message ?? err
                                     }`,
                                 );
-                                return [];
+                                return { prefix: '', items: [] };
                             }
                         }),
                     );
 
-                    for (const items of perSubResults) {
+                    for (const { prefix, items } of perSubResults) {
                         for (const { key, proxy } of items) {
                             const keep =
                                 selectionMode === 'selected'
                                     ? selectedSet.has(key)
                                     : !excludedSet.has(key);
                             if (keep) {
-                                filteredProxies.push(proxy);
+                                filteredProxies.push(
+                                    prefix
+                                        ? {
+                                              ...proxy,
+                                              name: `${prefix}${String(
+                                                  proxy?.name ?? '',
+                                              )}`,
+                                          }
+                                        : proxy,
+                                );
                             }
                         }
                     }
@@ -571,26 +587,34 @@ export default function registerAuthRoutes($app) {
                                     noFlow: true,
                                 },
                             );
+                            const prefix = getSubNodePrefix(sub);
                             const keyed = assignNodeKeys(sub.name, proxies);
-                            const nodes = keyed.map(({ key, proxy }) => ({
-                                key,
-                                subName: sub.name,
-                                subDisplayName: sub.displayName || sub.name,
-                                name: String(proxy?.name ?? ''),
-                                type: String(proxy?.type || 'unknown'),
-                                server: String(proxy?.server || ''),
-                                port: proxy?.port ?? '',
-                                network: String(proxy?.network || ''),
-                                tls: Boolean(
-                                    proxy?.tls ||
-                                        proxy?.['reality-opts'] ||
-                                        proxy?.sni,
-                                ),
-                                udp: Boolean(proxy?.udp),
-                            }));
+                            const nodes = keyed.map(({ key, proxy }) => {
+                                const rawName = String(proxy?.name ?? '');
+                                return {
+                                    key,
+                                    subName: sub.name,
+                                    subDisplayName: sub.displayName || sub.name,
+                                    originalName: rawName,
+                                    name: prefix
+                                        ? `${prefix}${rawName}`
+                                        : rawName,
+                                    type: String(proxy?.type || 'unknown'),
+                                    server: String(proxy?.server || ''),
+                                    port: proxy?.port ?? '',
+                                    network: String(proxy?.network || ''),
+                                    tls: Boolean(
+                                        proxy?.tls ||
+                                            proxy?.['reality-opts'] ||
+                                            proxy?.sni,
+                                    ),
+                                    udp: Boolean(proxy?.udp),
+                                };
+                            });
                             return {
                                 name: sub.name,
                                 displayName: sub.displayName || sub.name,
+                                nodePrefix: prefix,
                                 source: sub.source || 'remote',
                                 url: sub.url || '',
                                 status: 'ok',
@@ -602,6 +626,7 @@ export default function registerAuthRoutes($app) {
                             return {
                                 name: sub.name,
                                 displayName: sub.displayName || sub.name,
+                                nodePrefix: getSubNodePrefix(sub),
                                 source: sub.source || 'remote',
                                 url: sub.url || '',
                                 status: 'error',

@@ -834,4 +834,93 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
             }
         }
     });
+
+    it('16. applies per-subscription nodePrefix in node pool preview and unified export without breaking checked node keys', async function () {
+        const linksRes = await httpRequest(baseUrl, '/auth/api/links', {
+            cookie: adminCookie,
+        });
+        const existingLink = linksRes.json.data.find(
+            (l) => l.name === '改名迁移测试出口',
+        );
+        expect(existingLink).to.be.an('object');
+
+        const patchPrefix1 = await httpRequest(
+            baseUrl,
+            '/api/sub/pool-b-renamed',
+            {
+                method: 'PATCH',
+                cookie: adminCookie,
+                body: { nodePrefix: '某某机场 | ' },
+            },
+        );
+        expect(patchPrefix1.status).to.equal(200);
+
+        const poolRes = await httpRequest(
+            baseUrl,
+            '/auth/api/nodes?sub=pool-b-renamed',
+            { cookie: adminCookie },
+        );
+        expect(poolRes.status).to.equal(200);
+        const subGroup = poolRes.json.data.subscriptions[0];
+        expect(subGroup.nodePrefix).to.equal('某某机场 | ');
+        expect(subGroup.nodes[0].name).to.equal('某某机场 | SG-Node');
+        expect(subGroup.nodes[0].originalName).to.equal('SG-Node');
+        expect(subGroup.nodes[0].key).to.equal('pool-b-renamed::SG-Node');
+
+        const exportJson1 = await httpRequest(
+            baseUrl,
+            `/s/${existingLink.token}/JSON`,
+        );
+        expect(exportJson1.status).to.equal(200);
+        expect(JSON.parse(exportJson1.text).map((n) => n.name)).to.deep.equal([
+            '某某机场 | SG-Node',
+        ]);
+
+        const exportClash1 = await httpRequest(
+            baseUrl,
+            `/s/${existingLink.token}/ClashMeta`,
+        );
+        expect(exportClash1.status).to.equal(200);
+        expect(exportClash1.text).to.include('某某机场 | SG-Node');
+
+        const patchPrefix2 = await httpRequest(
+            baseUrl,
+            '/api/sub/pool-b-renamed',
+            {
+                method: 'PATCH',
+                cookie: adminCookie,
+                body: { nodePrefix: '[新前缀] ' },
+            },
+        );
+        expect(patchPrefix2.status).to.equal(200);
+
+        const exportJson2 = await httpRequest(
+            baseUrl,
+            `/s/${existingLink.token}/JSON`,
+        );
+        expect(exportJson2.status).to.equal(200);
+        expect(JSON.parse(exportJson2.text).map((n) => n.name)).to.deep.equal([
+            '[新前缀] SG-Node',
+        ]);
+
+        const clearPrefix = await httpRequest(
+            baseUrl,
+            '/api/sub/pool-b-renamed',
+            {
+                method: 'PATCH',
+                cookie: adminCookie,
+                body: { nodePrefix: '' },
+            },
+        );
+        expect(clearPrefix.status).to.equal(200);
+
+        const exportJson3 = await httpRequest(
+            baseUrl,
+            `/s/${existingLink.token}/JSON`,
+        );
+        expect(exportJson3.status).to.equal(200);
+        expect(JSON.parse(exportJson3.text).map((n) => n.name)).to.deep.equal([
+            'SG-Node',
+        ]);
+    });
 });

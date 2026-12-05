@@ -966,6 +966,7 @@
             '</div>' +
             '<div style="display:flex;gap:5px;flex-shrink:0;flex-wrap:wrap;">' +
               '<span class="badge badge-muted">' + (isLocal ? '本地节点' : '远程订阅') + '</span>' +
+              (sub.nodePrefix ? '<span class="badge badge-muted" title="节点前缀">前缀：' + escapeHtml(sub.nodePrefix) + '</span>' : '') +
               statusBadge +
             '</div>' +
           '</div>' +
@@ -1199,10 +1200,23 @@
     );
   }
 
+  function formatPrefixPreviewText(prefix) {
+    return prefix ? '效果预览：' + prefix + '香港 01' : '当前保持原始节点名称';
+  }
+
+  function updateSubPrefixPreview() {
+    var input = document.getElementById('subNodePrefixInput');
+    var preview = document.getElementById('subPrefixPreview');
+    if (input && preview) {
+      preview.textContent = formatPrefixPreviewText(input.value || '');
+    }
+  }
+
   function openSubModal(existingSub) {
     var isEdit = Boolean(existingSub);
     var source = existingSub && existingSub.source === 'local' ? 'local' : 'remote';
     var displayName = existingSub ? existingSub.displayName || existingSub.name : '';
+    var nodePrefix = existingSub && typeof existingSub.nodePrefix === 'string' ? existingSub.nodePrefix : '';
 
     openModal(
       '<div class="modal-header">' +
@@ -1218,7 +1232,17 @@
         '</div>' +
         '<div class="field">' +
           '<label>订阅名称</label>' +
-          '<input class="input" name="displayName" required placeholder="例如：主力机场 / 日本自建" value="' + escapeHtml(displayName) + '" />' +
+          '<input class="input" id="subDisplayNameInput" name="displayName" required placeholder="例如：主力机场 / 日本自建" value="' + escapeHtml(displayName) + '" />' +
+        '</div>' +
+        '<div class="field">' +
+          '<label>节点名称前缀（可选）</label>' +
+          '<input class="input" id="subNodePrefixInput" name="nodePrefix" placeholder="例如：某某机场 | （留空保持原名，末尾空格会保留）" value="' + escapeHtml(nodePrefix) + '" />' +
+          '<div class="client-chips" style="margin-top:6px;">' +
+            '<button class="chip-btn" type="button" data-action="fill-node-prefix" data-template="pipe">用订阅名 + " | "</button>' +
+            '<button class="chip-btn" type="button" data-action="fill-node-prefix" data-template="bracket">用 [订阅名] </button>' +
+            '<button class="chip-btn" type="button" data-action="fill-node-prefix" data-template="clear">清空</button>' +
+          '</div>' +
+          '<div class="field-hint" id="subPrefixPreview">' + escapeHtml(formatPrefixPreviewText(nodePrefix)) + '</div>' +
         '</div>' +
         '<div class="field' + (source === 'local' ? ' hidden' : '') + '" id="subRemoteField">' +
           '<label>订阅链接（支持多条，每行一个）</label>' +
@@ -1653,6 +1677,20 @@
       return;
     }
 
+    if (action === 'fill-node-prefix') {
+      var prefixInput = document.getElementById('subNodePrefixInput');
+      var nameInput = document.getElementById('subDisplayNameInput');
+      var tmpl = el.dataset.template;
+      if (prefixInput) {
+        var baseName = (nameInput && nameInput.value ? nameInput.value.trim() : '') || '订阅';
+        if (tmpl === 'pipe') prefixInput.value = baseName + ' | ';
+        else if (tmpl === 'bracket') prefixInput.value = '[' + baseName + '] ';
+        else prefixInput.value = '';
+        updateSubPrefixPreview();
+      }
+      return;
+    }
+
     if (action === 'delete-sub') {
       var delSubName = el.dataset.subName;
       var subObj = state.subs.find(function (s) {
@@ -1819,6 +1857,10 @@
       }
       return;
     }
+    if (target.id === 'subNodePrefixInput') {
+      updateSubPrefixPreview();
+      return;
+    }
     if (target.id === 'subsSearchInput') {
       var sPos = target.selectionStart;
       state.subsSearch = target.value;
@@ -1882,6 +1924,7 @@
       var origName = String(sfd.get('origName') || '').trim();
       var source = String(sfd.get('source') || 'remote');
       var displayName = String(sfd.get('displayName') || '').trim();
+      var nodePrefix = String(sfd.get('nodePrefix') || '');
       var slugRaw = String(sfd.get('slugName') || '').trim();
       var url = String(sfd.get('url') || '').trim();
       var content = String(sfd.get('content') || '');
@@ -1910,9 +1953,15 @@
       }
 
       try {
+        var prevSub = origName
+          ? state.subs.find(function (s) {
+              return s.name === origName;
+            })
+          : null;
         var subPayload = {
           name: finalSlug,
           displayName: displayName,
+          nodePrefix: nodePrefix,
           source: source,
           url: source === 'remote' ? url : '',
           content: source === 'local' ? content : '',
@@ -1920,7 +1969,7 @@
           proxy: proxy,
           subUserinfo: subUserinfo,
           passThroughUA: passThroughUA,
-          process: [],
+          process: prevSub && Array.isArray(prevSub.process) ? prevSub.process : [],
         };
 
         var savedSub;
