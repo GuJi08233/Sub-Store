@@ -30,6 +30,7 @@ import { maskAgeSecretInUrl, normalizeAgePublicKeyConfig } from '@/utils/age';
 import { normalizeEditorLanguageConfig } from '@/utils/editor-language';
 import { getCurrentUserContext } from '@/utils/user-store';
 import { isAuthEnabled, renameSubInCustomLinks } from '@/utils/auth';
+import { validateSafeRegexPattern } from '@/utils/safe-regex';
 
 if (!$.read(SUBS_KEY)) $.write({}, SUBS_KEY);
 
@@ -303,18 +304,11 @@ function normalizeSubExcludeFilter(sub) {
     if (!sub || typeof sub !== 'object' || sub.excludeFilter === undefined) {
         return;
     }
-    const trimmed = String(sub.excludeFilter || '').trim();
-    if (trimmed) {
-        try {
-            new RegExp(trimmed, 'i');
-        } catch (err) {
-            throw new RequestInvalidError(
-                'INVALID_EXCLUDE_FILTER',
-                `排除规则正则表达式无效: ${err?.message ?? err}`,
-            );
-        }
+    const check = validateSafeRegexPattern(sub.excludeFilter);
+    if (!check.valid) {
+        throw new RequestInvalidError('INVALID_EXCLUDE_FILTER', check.reason);
     }
-    sub.excludeFilter = trimmed;
+    sub.excludeFilter = check.pattern;
 }
 
 function updateSubscription(req, res) {

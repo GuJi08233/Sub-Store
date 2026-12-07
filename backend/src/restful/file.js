@@ -409,6 +409,17 @@ async function getFile(req, res, next) {
                 }),
             );
         } catch (err) {
+            if (err?.code === 'FORBIDDEN_SCRIPT_EXECUTION') {
+                failed(
+                    res,
+                    new RequestInvalidError(
+                        'FORBIDDEN_SCRIPT_EXECUTION',
+                        err.message,
+                    ),
+                    403,
+                );
+                return;
+            }
             $.notify(
                 `🌍 Sub-Store 下载文件失败`,
                 `❌ 无法下载文件：${name}！`,

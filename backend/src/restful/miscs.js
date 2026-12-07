@@ -25,6 +25,9 @@ import {
     isAgeArmor,
 } from '@/utils/age';
 
+import { getCurrentUserContext } from '@/utils/user-store';
+import { getUserById, isAuthEnabled } from '@/utils/auth';
+
 const GIST_TOKEN_PATH = 'settings.gistToken';
 const GIST_DOWNLOAD_TOKEN_STRATEGY_PATH = 'settings.gistDownloadTokenStrategy';
 const DEFAULT_FRONTEND_URL = 'https://sub.xream.eu.org';
@@ -123,10 +126,23 @@ export default function register($app) {
 }
 
 function getEnv(req, res) {
-    env.feature = env.feature || {};
-    env.feature.archive = true;
+    const feature = {
+        ...(env.feature || {}),
+        archive: true,
+    };
     if (ENV().isSubsCheckPro || req.query.share) {
-        env.feature.share = true;
+        feature.share = true;
+    }
+    let responseEnv = {
+        ...env,
+        feature,
+    };
+    if (ENV().isNode && isAuthEnabled()) {
+        const ctx = getCurrentUserContext();
+        const user = ctx?.userId ? getUserById(ctx.userId) : null;
+        if (!user || user.role !== 'admin') {
+            delete responseEnv.meta;
+        }
     }
     res.set('Content-Type', 'application/json;charset=UTF-8').send(
         JSON.stringify(
@@ -134,7 +150,7 @@ function getEnv(req, res) {
                 status: 'success',
                 data: {
                     guide: `⚠️⚠️⚠️ 您当前看到的是后端的响应. 若想配合前端使用, 可访问官方前端 ${DEFAULT_FRONTEND_URL} 后自行配置后端地址, 或一键配置后端 ${DEFAULT_FRONTEND_URL}?api=https://a.com/xxx (假设 https://a.com 是你后端的域名, /xxx 是自定义路径). 需注意 HTTPS 前端无法请求非本地的 HTTP 后端(部分浏览器上也无法访问本地 HTTP 后端). 请配置反代或在局域网自建 HTTP 前端. 如果还有问题, 可查看此排查说明: https://telegram.me/zhetengsha/1068`,
-                    ...env,
+                    ...responseEnv,
                 },
             },
             null,

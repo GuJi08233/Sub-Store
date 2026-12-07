@@ -19,5 +19,7 @@ services:
       # 可选：全局定时同步到 Gist / GitLab（按已配置 Token 的用户分别执行）
       # - SUB_STORE_BACKEND_SYNC_CRON=55 23 * * *
       # - SUB_STORE_BACKEND_UPLOAD_CRON=0 */6 * * *
-      # 可选：自定义外部前端跨域白名单（单域名同源访问默认已放行）
+      # 可选：自定义外部前端跨域白名单（多用户模式下默认仅放行同源访问）
       # - SUB_STORE_CORS_ALLOWED_ORIGINS=https://sub.example.com
+      # 可选：部署在 Nginx / Caddy / Cloudflare 等反向代理后时开启（填可信代理跳数，如 1），用于准确识别登录限流客户端 IP
+      # - SUB_STORE_TRUST_PROXY=1

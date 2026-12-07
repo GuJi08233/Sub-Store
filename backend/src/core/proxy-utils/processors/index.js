@@ -13,6 +13,9 @@ import { isMihomoConfigFile } from '@/utils/file-type';
 import { SETTINGS_KEY } from '@/constants';
 import YAML from '@/utils/yaml';
 
+import { getCurrentUserContext } from '@/utils/user-store';
+import { getUserById, isAuthEnabled } from '@/utils/auth';
+
 import env from '@/utils/env';
 import {
     getFlowField,
@@ -1620,6 +1623,9 @@ export async function ApplyResponseTransformer(transformer, res) {
     } catch (err) {
         let funcErr = '';
         const funcErrMsg = `${err.message ?? err}`;
+        if (err?.code === 'FORBIDDEN_SCRIPT_EXECUTION') {
+            throw err;
+        }
         if (!funcErrMsg.includes('$res is not defined')) {
             $.error(
                 `Cannot apply ${transformer.name}(function transformFunction)! Reason: ${err}`,
@@ -1655,6 +1661,9 @@ async function ApplyFilter(filter, objs) {
     } catch (err) {
         let funcErr = '';
         let funcErrMsg = `${err.message ?? err}`;
+        if (err?.code === 'FORBIDDEN_SCRIPT_EXECUTION') {
+            throw err;
+        }
         if (funcErrMsg.includes('$server is not defined')) {
             funcErr = '';
         } else {
@@ -1691,6 +1700,9 @@ async function ApplyOperator(operator, objs) {
     } catch (err) {
         let funcErr = '';
         let funcErrMsg = `${err.message ?? err}`;
+        if (err?.code === 'FORBIDDEN_SCRIPT_EXECUTION') {
+            throw err;
+        }
         if (
             funcErrMsg.includes('$server is not defined') ||
             funcErrMsg.includes('$content is not defined') ||
@@ -1760,7 +1772,37 @@ function clone(object) {
     return JSON.parse(JSON.stringify(object));
 }
 
+function assertScriptExecutionAllowed() {
+    if (!$.env.isNode || !isAuthEnabled()) {
+        return;
+    }
+    try {
+        const allowVal = eval('process.env.SUB_STORE_AUTH_ALLOW_USER_SCRIPTS');
+        if (
+            ['true', '1', 'yes', 'on'].includes(
+                String(allowVal || '')
+                    .trim()
+                    .toLowerCase(),
+            )
+        ) {
+            return;
+        }
+    } catch {
+        // ignore
+    }
+    const ctx = getCurrentUserContext();
+    const user = ctx?.userId ? getUserById(ctx.userId) : null;
+    if (user && user.role === 'admin' && !user.disabled) {
+        return;
+    }
+    const err = new Error('多用户模式下仅管理员允许执行自定义脚本操作');
+    err.code = 'FORBIDDEN_SCRIPT_EXECUTION';
+    err.statusCode = 403;
+    throw err;
+}
+
 function createDynamicFunction(name, script, $arguments, $options) {
+    assertScriptExecutionAllowed();
     const flowUtils = {
         getFlowField,
         getFlowHeaders,

@@ -95,22 +95,38 @@ export function ensureUserCacheShape(rawCache) {
     return cache;
 }
 
-export function writeFileAtomic(filePath, content) {
+export function writeFileAtomic(filePath, content, options = {}) {
     const fs = getFs();
     const path = getPath();
     if (!fs || !path) return;
 
+    const { mode } = options || {};
     const dir = path.dirname(filePath);
     fs.mkdirSync(dir, { recursive: true });
     const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random()
         .toString(36)
         .slice(2, 8)}.tmp`;
-    fs.writeFileSync(tmpPath, content, 'utf-8');
+    const writeOpts = mode ? { encoding: 'utf-8', mode } : 'utf-8';
+    fs.writeFileSync(tmpPath, content, writeOpts);
+    if (mode) {
+        try {
+            fs.chmodSync(tmpPath, mode);
+        } catch {
+            // ignore chmod failure on platforms that do not support POSIX modes
+        }
+    }
     try {
         fs.renameSync(tmpPath, filePath);
     } catch {
         try {
-            fs.writeFileSync(filePath, content, 'utf-8');
+            fs.writeFileSync(filePath, content, writeOpts);
+            if (mode) {
+                try {
+                    fs.chmodSync(filePath, mode);
+                } catch {
+                    // ignore chmod failure
+                }
+            }
         } finally {
             try {
                 if (fs.existsSync(tmpPath)) {

@@ -343,7 +343,7 @@ form.addEventListener('submit', async (e) => {
         localStorage.clear();
         localStorage.setItem('__ss_auth_uid', user.id);
         localStorage.setItem('__ss_auth_subkey', user.subKey);
-        location.replace('/?api=' + encodeURIComponent(location.origin + '/u/' + user.subKey));
+        location.replace('/');
     } catch (err) {
         showAlert('请求失败：' + err.message, 'error');
         submitBtn.disabled = false;
@@ -358,6 +358,7 @@ export function renderLoginPage(redirectPath = '/') {
         typeof redirectPath === 'string' &&
         redirectPath.startsWith('/') &&
         !redirectPath.startsWith('//') &&
+        !redirectPath.startsWith('/\\') &&
         !redirectPath.startsWith('/auth/login') &&
         !redirectPath.startsWith('/auth/setup')
             ? redirectPath
@@ -420,8 +421,6 @@ form.addEventListener('submit', async (e) => {
             localStorage.clear();
             localStorage.setItem('__ss_auth_uid', user.id);
             localStorage.setItem('__ss_auth_subkey', user.subKey);
-            location.replace('/?api=' + encodeURIComponent(location.origin + '/u/' + user.subKey));
-            return;
         }
         location.replace(redirectTarget || '/');
     } catch (err) {

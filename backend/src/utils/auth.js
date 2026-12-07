@@ -12,15 +12,73 @@ import {
 } from '@/utils/user-store';
 import { stopUserArtifactCronJobs } from '@/utils/artifact-cron';
 import { findShareToken } from '@/restful/token';
+import { validateSafeRegexPattern } from '@/utils/safe-regex';
 
 export const SESSION_COOKIE_NAME = 'sub_store_session';
 export const VALID_LINK_SOURCE_TYPES = ['all', 'sub', 'col', 'file'];
 export const VALID_SELECTION_MODES = ['all', 'selected', 'subs'];
+export const FORBIDDEN_PUBLIC_QUERY_KEYS = new Set([
+    'url',
+    'content',
+    'fakesub',
+    'fakefile',
+    '_fakenode',
+    'mergesources',
+    'subinfourl',
+    'subinfouseragent',
+    'ua',
+    'proxy',
+    'type',
+    'source',
+    'sourcetype',
+    'sourcename',
+    'mode',
+    '$options',
+]);
+export const ALLOWED_PUBLIC_QUERY_KEYS = new Set([
+    'target',
+    'platform',
+    'noFlow',
+    'noCache',
+    'includeUnsupportedProxy',
+    'prettyYaml',
+    'pretty-yaml',
+    'produceType',
+    'download',
+    'ignoreFailedRemoteSub',
+    'mihomoExternal',
+    'mihomoMerge',
+    'mihomoMergeName',
+    'mihomoLocalPort',
+]);
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{2,32}$/;
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_ATTEMPTS = 10;
+const MAX_LOGIN_RATE_ENTRIES = 10000;
+const DUMMY_PASSWORD_SALT = '00000000000000000000000000000000';
+
+export function hasForbiddenPublicQueryOverride(query) {
+    if (!query || typeof query !== 'object') return false;
+    for (const key of Object.keys(query)) {
+        if (FORBIDDEN_PUBLIC_QUERY_KEYS.has(String(key).toLowerCase())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+export function filterAllowedPublicQuery(query) {
+    const filtered = {};
+    if (!query || typeof query !== 'object') return filtered;
+    for (const key of Object.keys(query)) {
+        if (ALLOWED_PUBLIC_QUERY_KEYS.has(key)) {
+            filtered[key] = query[key];
+        }
+    }
+    return filtered;
+}
 
 let cachedAuthStore = null;
 const loginFailures = new Map();
@@ -122,12 +180,16 @@ function loadAuthData() {
                 // ignore
             }
             data = createDefaultAuthData();
-            writeFileAtomic(filePath, JSON.stringify(data, null, 2));
+            writeFileAtomic(filePath, JSON.stringify(data, null, 2), {
+                mode: 0o600,
+            });
         }
     } else {
         data = createDefaultAuthData();
         if (fs) {
-            writeFileAtomic(filePath, JSON.stringify(data, null, 2));
+            writeFileAtomic(filePath, JSON.stringify(data, null, 2), {
+                mode: 0o600,
+            });
         }
     }
 
@@ -138,7 +200,7 @@ function loadAuthData() {
 function persistAuthData(data) {
     const filePath = getAuthFilePath();
     cachedAuthStore = { filePath, data };
-    writeFileAtomic(filePath, JSON.stringify(data, null, 2));
+    writeFileAtomic(filePath, JSON.stringify(data, null, 2), { mode: 0o600 });
 }
 
 export function resetAuthCache() {
@@ -169,6 +231,43 @@ function verifyPassword(password, storedHash) {
         return false;
     }
     return crypto.timingSafeEqual(derived, expected);
+}
+
+function scryptAsync(password, salt, keylen) {
+    const crypto = getCrypto();
+    return new Promise((resolve, reject) => {
+        crypto.scrypt(password, salt, keylen, (err, derivedKey) => {
+            if (err) reject(err);
+            else resolve(derivedKey);
+        });
+    });
+}
+
+async function verifyPasswordAsync(password, storedHash) {
+    if (typeof password !== 'string' || typeof storedHash !== 'string') {
+        return false;
+    }
+    const parts = storedHash.split(':');
+    if (parts.length !== 3 || parts[0] !== 'scrypt') {
+        return false;
+    }
+    const [, salt, expectedHex] = parts;
+    const crypto = getCrypto();
+    const derived = await scryptAsync(password, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) {
+        return false;
+    }
+    return crypto.timingSafeEqual(derived, expected);
+}
+
+function safeTokenEqual(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const crypto = getCrypto();
+    const bufA = Buffer.from(a, 'utf8');
+    const bufB = Buffer.from(b, 'utf8');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
 }
 
 function getPasswordVersion(user) {
@@ -284,6 +383,35 @@ export function authenticateUser({ username, password } = {}) {
     return sanitizeUser(user);
 }
 
+export async function authenticateUserAsync({ username, password } = {}) {
+    const cleanUsername = String(username || '').trim().toLowerCase();
+    if (!cleanUsername || typeof password !== 'string' || !password) {
+        throw makeHttpError(401, 'INVALID_CREDENTIALS', '用户名或密码错误');
+    }
+
+    const auth = loadAuthData();
+    const user = auth.users.find(
+        (item) => item.username.toLowerCase() === cleanUsername,
+    );
+    if (!user) {
+        // Constant-work dummy derivation to avoid timing-based username enumeration
+        await scryptAsync(password, DUMMY_PASSWORD_SALT, 64);
+        throw makeHttpError(401, 'INVALID_CREDENTIALS', '用户名或密码错误');
+    }
+    const passwordOk = await verifyPasswordAsync(password, user.passwordHash);
+    if (!passwordOk) {
+        throw makeHttpError(401, 'INVALID_CREDENTIALS', '用户名或密码错误');
+    }
+    if (user.disabled) {
+        throw makeHttpError(403, 'USER_DISABLED', '该账号已被禁用');
+    }
+
+    user.lastLoginAt = Date.now();
+    persistAuthData(auth);
+    getOrCreateUserContext(user.id);
+    return sanitizeUser(user);
+}
+
 export function listUsers() {
     const auth = loadAuthData();
     const linkCounts = new Map();
@@ -309,7 +437,7 @@ export function findUserBySubKey(subKey) {
     if (typeof subKey !== 'string' || !subKey) return null;
     const auth = loadAuthData();
     const user = auth.users.find(
-        (item) => item.subKey === subKey && !item.disabled,
+        (item) => !item.disabled && safeTokenEqual(item.subKey, subKey),
     );
     return user ? sanitizeUser(user) : null;
 }
@@ -560,44 +688,114 @@ export function buildClearSessionCookieHeader(req) {
     return attrs.join('; ');
 }
 
+export function getTrustedProxyHops() {
+    try {
+        const raw = eval('process.env.SUB_STORE_TRUST_PROXY');
+        if (raw === undefined || raw === null) return 0;
+        const text = String(raw).trim().toLowerCase();
+        if (!text || ['false', '0', 'no', 'off'].includes(text)) return 0;
+        if (['true', 'yes', 'on'].includes(text)) return 1;
+        const num = Number(text);
+        if (Number.isInteger(num) && num > 0) {
+            return Math.min(num, 10);
+        }
+    } catch {
+        // ignore
+    }
+    return 0;
+}
+
 export function getClientIp(req) {
-    const xf = req?.headers?.['x-forwarded-for'];
-    if (typeof xf === 'string' && xf.trim()) {
-        return xf.split(',')[0].trim();
+    const trustedHops = getTrustedProxyHops();
+    if (trustedHops > 0) {
+        const xf = req?.headers?.['x-forwarded-for'];
+        if (typeof xf === 'string' && xf.trim()) {
+            const ips = xf
+                .split(',')
+                .map((part) => part.trim())
+                .filter(Boolean);
+            if (ips.length > 0) {
+                return ips[Math.max(0, ips.length - trustedHops)];
+            }
+        }
     }
     return req?.socket?.remoteAddress || 'unknown';
 }
 
-export function checkLoginRateLimit(ip) {
-    const now = Date.now();
-    const record = loginFailures.get(ip);
-    if (!record) return { allowed: true };
+function getRateLimitKeys(ip, username) {
+    const keys = [];
+    if (ip) keys.push(`ip:${ip}`);
+    const cleanUser = String(username || '').trim().toLowerCase();
+    if (cleanUser) keys.push(`user:${cleanUser}`);
+    return keys;
+}
 
-    const recent = record.filter((ts) => now - ts < LOGIN_RATE_WINDOW_MS);
-    if (recent.length === 0) {
-        loginFailures.delete(ip);
-        return { allowed: true };
+function pruneLoginFailures(now) {
+    for (const [key, timestamps] of loginFailures.entries()) {
+        const recent = timestamps.filter((ts) => now - ts < LOGIN_RATE_WINDOW_MS);
+        if (recent.length === 0) {
+            loginFailures.delete(key);
+        } else if (recent.length !== timestamps.length) {
+            loginFailures.set(key, recent);
+        }
     }
-    loginFailures.set(ip, recent);
-    if (recent.length >= LOGIN_MAX_ATTEMPTS) {
-        const retryAfterSec = Math.ceil(
-            (LOGIN_RATE_WINDOW_MS - (now - recent[0])) / 1000,
-        );
-        return { allowed: false, retryAfterSec };
+    while (loginFailures.size >= MAX_LOGIN_RATE_ENTRIES) {
+        const oldestKey = loginFailures.keys().next().value;
+        if (oldestKey === undefined) break;
+        loginFailures.delete(oldestKey);
+    }
+}
+
+export function checkLoginRateLimit(ip, username = '') {
+    const now = Date.now();
+    const keys = getRateLimitKeys(ip, username);
+    let maxRetryAfterSec = 0;
+
+    for (const key of keys) {
+        const record = loginFailures.get(key);
+        if (!record) continue;
+
+        const recent = record.filter((ts) => now - ts < LOGIN_RATE_WINDOW_MS);
+        if (recent.length === 0) {
+            loginFailures.delete(key);
+            continue;
+        }
+        loginFailures.set(key, recent);
+        if (recent.length >= LOGIN_MAX_ATTEMPTS) {
+            const retryAfterSec = Math.ceil(
+                (LOGIN_RATE_WINDOW_MS - (now - recent[0])) / 1000,
+            );
+            if (retryAfterSec > maxRetryAfterSec) {
+                maxRetryAfterSec = retryAfterSec;
+            }
+        }
+    }
+
+    if (maxRetryAfterSec > 0) {
+        return { allowed: false, retryAfterSec: maxRetryAfterSec };
     }
     return { allowed: true };
 }
 
-export function recordLoginFailure(ip) {
+export function recordLoginFailure(ip, username = '') {
     const now = Date.now();
-    const record = loginFailures.get(ip) || [];
-    const recent = record.filter((ts) => now - ts < LOGIN_RATE_WINDOW_MS);
-    recent.push(now);
-    loginFailures.set(ip, recent);
+    if (loginFailures.size >= MAX_LOGIN_RATE_ENTRIES) {
+        pruneLoginFailures(now);
+    }
+    const keys = getRateLimitKeys(ip, username);
+    for (const key of keys) {
+        const record = loginFailures.get(key) || [];
+        const recent = record.filter((ts) => now - ts < LOGIN_RATE_WINDOW_MS);
+        recent.push(now);
+        loginFailures.set(key, recent);
+    }
 }
 
-export function clearLoginFailures(ip) {
-    loginFailures.delete(ip);
+export function clearLoginFailures(ip, username = '') {
+    const keys = getRateLimitKeys(ip, username);
+    for (const key of keys) {
+        loginFailures.delete(key);
+    }
 }
 
 function normalizeExpiresAt(expiresAt) {
@@ -650,23 +848,14 @@ function normalizeNodeKeyList(list) {
 }
 
 function normalizeExcludeFilter(raw, { strict = false } = {}) {
-    const trimmed = String(raw || '').trim();
-    if (!trimmed) {
-        return '';
-    }
-    try {
-        new RegExp(trimmed, 'i');
-    } catch (err) {
+    const check = validateSafeRegexPattern(raw);
+    if (!check.valid) {
         if (strict) {
-            throw makeHttpError(
-                400,
-                'INVALID_EXCLUDE_FILTER',
-                `排除规则正则表达式无效: ${err?.message ?? err}`,
-            );
+            throw makeHttpError(400, 'INVALID_EXCLUDE_FILTER', check.reason);
         }
         return '';
     }
-    return trimmed;
+    return check.pattern;
 }
 
 function validateLinkSource(sourceType, sourceName) {
@@ -913,7 +1102,9 @@ export function deleteCustomLink(userId, linkId) {
 export function resolveCustomLinkByToken(token, { recordAccess = true } = {}) {
     if (typeof token !== 'string' || !token) return null;
     const auth = loadAuthData();
-    const link = auth.customLinks.find((item) => item.token === token);
+    const link = auth.customLinks.find((item) =>
+        safeTokenEqual(item.token, token),
+    );
     if (!link || !link.enabled) return null;
     if (link.expiresAt != null && Date.now() > link.expiresAt) return null;
 

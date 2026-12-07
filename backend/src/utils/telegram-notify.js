@@ -3,6 +3,7 @@ import { HTTP } from '@/vendor/open-api';
 import { SUBS_KEY } from '@/constants';
 import getFs from '@/runtime/fs';
 import getPath from '@/runtime/path';
+import getDns from '@/runtime/dns';
 import {
     getFlowHeaders,
     getRmainingDays,
@@ -13,11 +14,179 @@ import {
     runWithUserContext,
     writeFileAtomic,
 } from '@/utils/user-store';
+import { getUserById } from '@/utils/auth';
 
 const USER_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const DEFAULT_API_BASE = 'https://api.telegram.org';
 const runningUsers = new Set();
 let schedulerStarted = false;
+
+function isPrivateNotifyUrlAllowedByEnv() {
+    try {
+        const val = eval('process.env.SUB_STORE_ALLOW_PRIVATE_NOTIFY_URL');
+        return ['true', '1', 'yes', 'on'].includes(
+            String(val || '')
+                .trim()
+                .toLowerCase(),
+        );
+    } catch {
+        return false;
+    }
+}
+
+function normalizeHostLiteral(hostname) {
+    return String(hostname || '')
+        .trim()
+        .toLowerCase()
+        .replace(/^\[|\]$/g, '')
+        .replace(/%.*$/, '')
+        .replace(/\.+$/, '');
+}
+
+function parseIpv4Octets(ip) {
+    const match = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!match) return null;
+    const octets = match.slice(1).map(Number);
+    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+        return null;
+    }
+    return octets;
+}
+
+function extractMappedIpv4(ipv6) {
+    const lower = ipv6.toLowerCase();
+    if (!lower.startsWith('::ffff:')) return null;
+    const rest = lower.slice('::ffff:'.length);
+    if (rest.includes('.')) {
+        return parseIpv4Octets(rest);
+    }
+    const hexMatch = rest.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (!hexMatch) return null;
+    const hi = parseInt(hexMatch[1], 16);
+    const lo = parseInt(hexMatch[2], 16);
+    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+}
+
+function isPrivateIpv4Octets(octets) {
+    if (!octets) return false;
+    const [a, b, c] = octets;
+    return (
+        a === 0 ||
+        a === 10 ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        a === 127 ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 0 && c === 0) ||
+        (a === 192 && b === 168) ||
+        (a === 198 && (b === 18 || b === 19)) ||
+        a >= 224
+    );
+}
+
+function isPrivateOrReservedIp(rawIp) {
+    const ip = normalizeHostLiteral(rawIp);
+    if (!ip) return true;
+    const v4 = parseIpv4Octets(ip);
+    if (v4) return isPrivateIpv4Octets(v4);
+
+    if (ip.includes(':')) {
+        const mappedV4 = extractMappedIpv4(ip);
+        if (mappedV4) return isPrivateIpv4Octets(mappedV4);
+        if (ip === '::' || ip === '::1') return true;
+        if (
+            /^f[cd][0-9a-f]{2}:/i.test(ip) ||
+            /^fe[89ab][0-9a-f]:/i.test(ip) ||
+            /^ff[0-9a-f]{2}:/i.test(ip)
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function isCloudMetadataHost(rawHost) {
+    const h = normalizeHostLiteral(rawHost);
+    if (!h) return true;
+    if (
+        [
+            '169.254.169.254',
+            '100.100.100.200',
+            'metadata.google.internal',
+            'metadata.goog',
+            'metadata',
+            'fd00:ec2::254',
+        ].includes(h)
+    ) {
+        return true;
+    }
+    const mappedV4 = extractMappedIpv4(h);
+    if (mappedV4) {
+        const dotted = mappedV4.join('.');
+        if (dotted === '169.254.169.254' || dotted === '100.100.100.200') {
+            return true;
+        }
+    }
+    return false;
+}
+
+function assertAllowedHost(hostname, { allowPrivateHosts = false, code, label }) {
+    const h = normalizeHostLiteral(hostname);
+    if (!h || isCloudMetadataHost(h)) {
+        throw makeError(400, code, `${label} 不允许指向云元数据或无效主机`);
+    }
+    if (allowPrivateHosts || isPrivateNotifyUrlAllowedByEnv()) {
+        return;
+    }
+    if (
+        h === 'localhost' ||
+        h.endsWith('.localhost') ||
+        h.endsWith('.local') ||
+        h.endsWith('.internal') ||
+        h.endsWith('.home.arpa') ||
+        isPrivateOrReservedIp(h) ||
+        (!h.includes(':') && !h.includes('.'))
+    ) {
+        throw makeError(
+            400,
+            code,
+            `${label} 不允许指向本机或内网地址`,
+        );
+    }
+}
+
+async function assertResolvedHostPublic(hostname, { allowPrivateHosts = false, code, label }) {
+    if (allowPrivateHosts || isPrivateNotifyUrlAllowedByEnv()) {
+        return;
+    }
+    const h = normalizeHostLiteral(hostname);
+    if (parseIpv4Octets(h) || h.includes(':')) {
+        if (isPrivateOrReservedIp(h)) {
+            throw makeError(400, code, `${label} 不允许指向本机或内网地址`);
+        }
+        return;
+    }
+    const dns = getDns();
+    if (!dns?.promises?.lookup) return;
+    let records = [];
+    try {
+        records = await dns.promises.lookup(h, { all: true });
+    } catch {
+        return;
+    }
+    for (const rec of records) {
+        if (
+            isCloudMetadataHost(rec.address) ||
+            isPrivateOrReservedIp(rec.address)
+        ) {
+            throw makeError(
+                400,
+                code,
+                `${label} 解析到了本机或内网地址，已被安全策略拦截`,
+            );
+        }
+    }
+}
 
 function makeError(statusCode, code, message) {
     const err = new Error(message);
@@ -62,18 +231,98 @@ function clampInt(val, min, max, fallback) {
     return Math.min(max, Math.max(min, Math.round(num)));
 }
 
-function normalizeApiBaseUrl(raw, { strict = false } = {}) {
+function normalizeApiBaseUrl(
+    raw,
+    { strict = false, allowPrivateHosts = false } = {},
+) {
     const trimmed = String(raw || '').trim().replace(/\/+$/, '');
     if (!trimmed) return DEFAULT_API_BASE;
-    if (!/^https?:\/\//i.test(trimmed)) {
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
         if (strict) {
             throw makeError(
                 400,
                 'INVALID_API_BASE_URL',
-                'Telegram API 地址必须以 http:// 或 https:// 开头',
+                'Telegram API 地址格式无效',
             );
         }
         return DEFAULT_API_BASE;
+    }
+    if (
+        !['http:', 'https:'].includes(parsed.protocol) ||
+        parsed.username ||
+        parsed.password ||
+        parsed.search ||
+        parsed.hash
+    ) {
+        if (strict) {
+            throw makeError(
+                400,
+                'INVALID_API_BASE_URL',
+                'Telegram API 地址必须为合法的 http:// 或 https:// 基础地址（不含凭据和查询参数）',
+            );
+        }
+        return DEFAULT_API_BASE;
+    }
+    try {
+        assertAllowedHost(parsed.hostname, {
+            allowPrivateHosts,
+            code: 'INVALID_API_BASE_URL',
+            label: 'Telegram API 地址',
+        });
+    } catch (err) {
+        if (strict) throw err;
+        return DEFAULT_API_BASE;
+    }
+    return trimmed;
+}
+
+function normalizeNotifyProxy(
+    raw,
+    { strict = false, allowPrivateHosts = false } = {},
+) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        if (strict) {
+            throw makeError(400, 'INVALID_NOTIFY_PROXY', '通知代理地址格式无效');
+        }
+        return '';
+    }
+    if (
+        ![
+            'http:',
+            'https:',
+            'socks:',
+            'socks4:',
+            'socks4a:',
+            'socks5:',
+            'socks5h:',
+        ].includes(parsed.protocol)
+    ) {
+        if (strict) {
+            throw makeError(
+                400,
+                'INVALID_NOTIFY_PROXY',
+                '通知代理仅支持 http/https/socks 协议',
+            );
+        }
+        return '';
+    }
+    try {
+        assertAllowedHost(parsed.hostname, {
+            allowPrivateHosts,
+            code: 'INVALID_NOTIFY_PROXY',
+            label: '通知代理地址',
+        });
+    } catch (err) {
+        if (strict) throw err;
+        return '';
     }
     return trimmed;
 }
@@ -99,7 +348,9 @@ function normalizeStoredConfig(raw) {
         enabled: Boolean(raw.enabled),
         botToken: typeof raw.botToken === 'string' ? raw.botToken : '',
         chatId: typeof raw.chatId === 'string' ? raw.chatId : '',
-        apiBaseUrl: normalizeApiBaseUrl(raw.apiBaseUrl),
+        apiBaseUrl: normalizeApiBaseUrl(raw.apiBaseUrl, {
+            allowPrivateHosts: true,
+        }),
         proxy: typeof raw.proxy === 'string' ? raw.proxy.trim() : '',
         trafficThresholdPct: clampInt(
             raw.trafficThresholdPct,
@@ -182,7 +433,9 @@ export function loadNotifyConfig(userId) {
 export function saveNotifyConfig(userId, cfg) {
     const filePath = getNotifyFilePath(userId);
     const normalized = normalizeStoredConfig(cfg);
-    writeFileAtomic(filePath, JSON.stringify(normalized, null, 2));
+    writeFileAtomic(filePath, JSON.stringify(normalized, null, 2), {
+        mode: 0o600,
+    });
     return normalized;
 }
 
@@ -190,7 +443,11 @@ export function getSanitizedNotifyConfig(userId) {
     return sanitizeNotifyConfig(loadNotifyConfig(userId));
 }
 
-export function updateNotifyConfig(userId, patch = {}) {
+export function updateNotifyConfig(
+    userId,
+    patch = {},
+    { allowPrivateHosts = false } = {},
+) {
     const current = loadNotifyConfig(userId);
     const next = { ...current };
 
@@ -211,10 +468,14 @@ export function updateNotifyConfig(userId, patch = {}) {
     if (patch.apiBaseUrl !== undefined) {
         next.apiBaseUrl = normalizeApiBaseUrl(patch.apiBaseUrl, {
             strict: true,
+            allowPrivateHosts,
         });
     }
     if (patch.proxy !== undefined) {
-        next.proxy = String(patch.proxy || '').trim();
+        next.proxy = normalizeNotifyProxy(patch.proxy, {
+            strict: true,
+            allowPrivateHosts,
+        });
     }
     if (patch.trafficThresholdPct !== undefined) {
         const val = Number(patch.trafficThresholdPct);
@@ -274,10 +535,18 @@ export async function sendTelegramMessage({
     apiBaseUrl = DEFAULT_API_BASE,
     proxy = '',
     text,
+    allowPrivateHosts = false,
 } = {}) {
     const cleanToken = validateBotToken(botToken);
     const cleanChatId = String(chatId || '').trim();
-    const cleanBase = normalizeApiBaseUrl(apiBaseUrl, { strict: true });
+    const cleanBase = normalizeApiBaseUrl(apiBaseUrl, {
+        strict: true,
+        allowPrivateHosts,
+    });
+    const cleanProxy = normalizeNotifyProxy(proxy, {
+        strict: true,
+        allowPrivateHosts,
+    });
 
     if (!cleanToken || !cleanChatId) {
         throw makeError(
@@ -285,6 +554,19 @@ export async function sendTelegramMessage({
             'MISSING_TELEGRAM_CONFIG',
             '请先填写 Telegram Bot Token 和 Chat ID',
         );
+    }
+
+    await assertResolvedHostPublic(new URL(cleanBase).hostname, {
+        allowPrivateHosts,
+        code: 'INVALID_API_BASE_URL',
+        label: 'Telegram API 地址',
+    });
+    if (cleanProxy) {
+        await assertResolvedHostPublic(new URL(cleanProxy).hostname, {
+            allowPrivateHosts,
+            code: 'INVALID_NOTIFY_PROXY',
+            label: '通知代理地址',
+        });
     }
 
     const url = `${cleanBase}/bot${cleanToken}/sendMessage`;
@@ -301,7 +583,7 @@ export async function sendTelegramMessage({
                 text: String(text || ''),
                 disable_web_page_preview: true,
             }),
-            proxy: proxy ? String(proxy).trim() : undefined,
+            proxy: cleanProxy || undefined,
             timeout: 15000,
         });
     } catch (err) {
@@ -681,11 +963,13 @@ export async function runUserSubscriptionAlertCheck(
                 ].join('\n');
 
                 try {
+                    const userRecord = getUserById(userId);
                     await sendTelegramMessage({
                         botToken: cfg.botToken,
                         chatId: cfg.chatId,
                         apiBaseUrl: cfg.apiBaseUrl,
                         proxy: cfg.proxy,
+                        allowPrivateHosts: userRecord?.role === 'admin',
                         text,
                     });
                     for (const item of toSend) {

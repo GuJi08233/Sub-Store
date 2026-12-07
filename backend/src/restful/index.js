@@ -37,6 +37,7 @@ import { AGE_PUBLIC_KEY } from '@/utils/age';
 import {
     findShareTokenOwner,
     findUserBySubKey,
+    hasForbiddenPublicQueryOverride,
     isAuthEnabled,
     isInitialized,
     listUsers,
@@ -141,6 +142,20 @@ export default function serve() {
                     }
 
                     const strippedPath = userPrefixMatch[2] || '/';
+                    let decodedStrippedPath = strippedPath;
+                    try {
+                        decodedStrippedPath = decodeURIComponent(strippedPath);
+                    } catch {
+                        res.status(404).end();
+                        return;
+                    }
+                    if (
+                        /(?:^|\/)\.\.(?:\/|$)/.test(strippedPath) ||
+                        /(?:^|\/)\.\.(?:\/|$)/.test(decodedStrippedPath)
+                    ) {
+                        res.status(404).end();
+                        return;
+                    }
                     const strippedUrl = stripUserSubKeyPrefix(
                         req.url,
                         userPrefixMatch[1],
@@ -158,13 +173,8 @@ export default function serve() {
                         const isOwnerSession =
                             sessionUser && sessionUser.id === owner.id;
                         if (
-                            isFileDownload &&
                             !isOwnerSession &&
-                            (req.query?.fakeFile ||
-                                req.query?.url ||
-                                req.query?.content ||
-                                req.query?.subInfoUrl ||
-                                req.query?.mergeSources)
+                            hasForbiddenPublicQueryOverride(req.query)
                         ) {
                             res.status(401).json({
                                 status: 'failed',

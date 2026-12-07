@@ -1288,4 +1288,401 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
         expect(migrated.selectedSubs).to.deep.equal(['sub-follow-on-v2']);
         expect(migrated.excludedNodes).to.deep.equal(['sub-follow-on-v2::F-2']);
     });
+
+    it('20. blocks non-admin script execution (Script Operator / Filter / Response Transformer) and hides server env meta from non-admin', async function () {
+        const createBob = await httpRequest(baseUrl, '/auth/api/admin/users', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                username: 'bob',
+                displayName: 'Bob',
+                password: 'BobPassword123',
+            },
+        });
+        expect(createBob.status).to.equal(201);
+        const bobUser = createBob.json.data;
+
+        const bobLogin = await httpRequest(baseUrl, '/auth/api/login', {
+            method: 'POST',
+            body: { username: 'bob', password: 'BobPassword123' },
+        });
+        expect(bobLogin.status).to.equal(200);
+        const bobCookie = bobLogin.cookie;
+
+        // Non-admin /api/utils/env must not expose server process/env metadata
+        const bobEnvRes = await httpRequest(baseUrl, '/api/utils/env', {
+            cookie: bobCookie,
+        });
+        expect(bobEnvRes.status).to.equal(200);
+        expect(bobEnvRes.json.data.meta).to.equal(undefined);
+
+        const adminEnvRes = await httpRequest(baseUrl, '/api/utils/env', {
+            cookie: adminCookie,
+        });
+        expect(adminEnvRes.status).to.equal(200);
+        expect(adminEnvRes.json.data.meta?.node).to.be.an('object');
+
+        // Non-admin preview with Script Operator is blocked with 403
+        const bobPreviewScript = await httpRequest(baseUrl, '/api/preview/sub', {
+            method: 'POST',
+            cookie: bobCookie,
+            body: {
+                name: 'bob-evil-preview',
+                source: 'local',
+                content:
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@bob.example.com:8388#BobNode',
+                process: [
+                    {
+                        type: 'Script Operator',
+                        args: {
+                            mode: 'script',
+                            content:
+                                'function operator(proxies) { return proxies; }',
+                        },
+                    },
+                ],
+            },
+        });
+        expect(bobPreviewScript.status).to.equal(403);
+        expect(bobPreviewScript.json?.error?.code).to.equal(
+            'FORBIDDEN_SCRIPT_EXECUTION',
+        );
+
+        // Non-admin saved sub with Script Filter is blocked on download
+        const bobCreateSub = await httpRequest(baseUrl, '/api/subs', {
+            method: 'POST',
+            cookie: bobCookie,
+            body: {
+                name: 'bob-script-sub',
+                source: 'local',
+                content:
+                    'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@bob.example.com:8388#BobNode',
+                process: [
+                    {
+                        type: 'Script Filter',
+                        args: {
+                            mode: 'script',
+                            content:
+                                'function filter(proxies) { return proxies.map(() => true); }',
+                        },
+                    },
+                ],
+            },
+        });
+        expect(bobCreateSub.status).to.equal(201);
+
+        const bobDownloadScript = await httpRequest(
+            baseUrl,
+            `/u/${bobUser.subKey}/download/bob-script-sub?target=JSON`,
+        );
+        expect(bobDownloadScript.status).to.equal(403);
+        expect(bobDownloadScript.json?.error?.code).to.equal(
+            'FORBIDDEN_SCRIPT_EXECUTION',
+        );
+
+        // Admin is still allowed to run Script Operator
+        const adminPreviewScript = await httpRequest(
+            baseUrl,
+            '/api/preview/sub',
+            {
+                method: 'POST',
+                cookie: adminCookie,
+                body: {
+                    name: 'admin-ok-preview',
+                    source: 'local',
+                    content:
+                        'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@adm.example.com:8388#AdmNode',
+                    process: [
+                        {
+                            type: 'Script Operator',
+                            args: {
+                                mode: 'script',
+                                content:
+                                    'function operator(proxies) { proxies[0].name = "RenamedByAdmin"; return proxies; }',
+                            },
+                        },
+                    ],
+                },
+            },
+        );
+        expect(adminPreviewScript.status).to.equal(200);
+        expect(adminPreviewScript.json.data.processed[0].name).to.equal(
+            'RenamedByAdmin',
+        );
+    });
+
+    it('21. blocks dangerous query overrides and path traversal on /s/:token and unauthenticated /u/:subKey', async function () {
+        const createFileRes = await httpRequest(baseUrl, '/api/files', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: 'public-test-file',
+                source: 'local',
+                content: 'hello-file-content',
+            },
+        });
+        expect(createFileRes.status).to.equal(201);
+
+        const fileLinkRes = await httpRequest(baseUrl, '/auth/api/links', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: '文件公开链',
+                sourceType: 'file',
+                sourceName: 'public-test-file',
+            },
+        });
+        expect(fileLinkRes.status).to.equal(201);
+        const fileToken = fileLinkRes.json.data.token;
+
+        const subLinkRes = await httpRequest(baseUrl, '/auth/api/links', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: '单订阅公开链',
+                sourceType: 'sub',
+                sourceName: 'admin-sub',
+                target: 'JSON',
+            },
+        });
+        expect(subLinkRes.status).to.equal(201);
+        const subToken = subLinkRes.json.data.token;
+
+        // Normal file link works
+        const okFile = await httpRequest(baseUrl, `/s/${fileToken}`);
+        expect(okFile.status).to.equal(200);
+        expect(okFile.text).to.equal('hello-file-content');
+
+        // File link cannot override sourceType/sourceName to read other subs or SSRF via fakeFile/url
+        const overrideFileSource = await httpRequest(
+            baseUrl,
+            `/s/${fileToken}?type=mihomoProfile&sourceType=subscription&sourceName=admin-sub`,
+        );
+        expect(overrideFileSource.status).to.equal(400);
+        expect(overrideFileSource.json?.error?.code).to.equal(
+            'UNSUPPORTED_PUBLIC_QUERY_OVERRIDE',
+        );
+
+        const overrideFakeFile = await httpRequest(
+            baseUrl,
+            `/s/${fileToken}?fakeFile=1&url=http://127.0.0.1:1/secret`,
+        );
+        expect(overrideFakeFile.status).to.equal(400);
+
+        // Sub link cannot SSRF via fakeSub/url/proxy
+        const overrideFakeSub = await httpRequest(
+            baseUrl,
+            `/s/${subToken}?fakeSub=1&url=http://127.0.0.1:1/secret`,
+        );
+        expect(overrideFakeSub.status).to.equal(400);
+
+        const overrideProxy = await httpRequest(
+            baseUrl,
+            `/s/${subToken}?proxy=http://127.0.0.1:7890`,
+        );
+        expect(overrideProxy.status).to.equal(400);
+
+        // Unauthenticated /u/:subKey blocks override params on both /download and /api/file
+        const subKeyFakeSub = await httpRequest(
+            baseUrl,
+            `/u/${adminUser.subKey}/download/admin-sub?fakeSub=1&url=http://127.0.0.1:1/`,
+        );
+        expect(subKeyFakeSub.status).to.equal(401);
+
+        const subKeyFileTypeOverride = await httpRequest(
+            baseUrl,
+            `/u/${adminUser.subKey}/api/file/public-test-file?type=mihomoProfile&sourceType=subscription&sourceName=admin-sub`,
+        );
+        expect(subKeyFileTypeOverride.status).to.equal(401);
+
+        // Path traversal under /u/:subKey is rejected
+        const traversalRes = await httpRequest(
+            baseUrl,
+            `/u/${adminUser.subKey}/download/..%2fapi/subs`,
+        );
+        expect(traversalRes.status).to.equal(404);
+    });
+
+    it('22. enforces strict default CORS, blocks cross-site CSRF, and sets security headers', async function () {
+        // Default upstream third-party origins must be blocked in auth mode unless explicitly configured
+        const vercelOrigin = await httpRequest(baseUrl, '/auth/api/me', {
+            cookie: adminCookie,
+            headers: { Origin: 'https://sub-store.vercel.app' },
+        });
+        expect(vercelOrigin.status).to.equal(403);
+
+        const stashHttpOrigin = await httpRequest(baseUrl, '/auth/api/me', {
+            cookie: adminCookie,
+            headers: { Origin: 'http://substore.stash' },
+        });
+        expect(stashHttpOrigin.status).to.equal(403);
+
+        // Cross-site CSRF on state-changing GET /api/utils/backup & /api/utils/refresh is blocked
+        const csrfBackup = await httpRequest(
+            baseUrl,
+            '/api/utils/backup?action=download',
+            {
+                cookie: adminCookie,
+                headers: { 'Sec-Fetch-Site': 'cross-site' },
+            },
+        );
+        expect(csrfBackup.status).to.equal(403);
+        expect(csrfBackup.json?.error?.code).to.equal('CSRF_BLOCKED');
+
+        const csrfRefresh = await httpRequest(baseUrl, '/api/utils/refresh', {
+            cookie: adminCookie,
+            headers: { 'Sec-Fetch-Site': 'cross-site' },
+        });
+        expect(csrfRefresh.status).to.equal(403);
+        expect(csrfRefresh.json?.error?.code).to.equal('CSRF_BLOCKED');
+
+        // Security headers are present on HTML and API responses
+        const loginPageRes = await httpRequest(baseUrl, '/auth/login');
+        expect(loginPageRes.status).to.equal(200);
+        expect(loginPageRes.headers.get('x-content-type-options')).to.equal(
+            'nosniff',
+        );
+        expect(loginPageRes.headers.get('x-frame-options')).to.equal('DENY');
+        expect(loginPageRes.headers.get('referrer-policy')).to.equal(
+            'no-referrer',
+        );
+        expect(loginPageRes.text).to.not.include('/?api=');
+    });
+
+    it('23. rejects ReDoS excludeFilter regexes while allowing normal patterns', async function () {
+        for (const evilRegex of ['(a+)+$', '(a|aa)+', '([a-z]+)*$', '(a)\\1']) {
+            const subRes = await httpRequest(baseUrl, '/api/subs', {
+                method: 'POST',
+                cookie: adminCookie,
+                body: {
+                    name: `redos-sub-${Math.random().toString(36).slice(2, 6)}`,
+                    source: 'local',
+                    content:
+                        'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@r.example.com:8388#Node',
+                    excludeFilter: evilRegex,
+                },
+            });
+            expect(subRes.status, `expected 400 for ${evilRegex}`).to.equal(400);
+
+            const linkRes = await httpRequest(baseUrl, '/auth/api/links', {
+                method: 'POST',
+                cookie: adminCookie,
+                body: {
+                    name: 'redos-link',
+                    sourceType: 'all',
+                    excludeFilter: evilRegex,
+                },
+            });
+            expect(linkRes.status, `expected 400 for ${evilRegex}`).to.equal(
+                400,
+            );
+        }
+
+        const safeLookaheadRes = await httpRequest(baseUrl, '/auth/api/links', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: {
+                name: '安全正则出口',
+                sourceType: 'all',
+                excludeFilter: '^(?:剩余|过期|官网).*',
+            },
+        });
+        expect(safeLookaheadRes.status).to.equal(201);
+    });
+
+    it('24. blocks Telegram notify SSRF against private/loopback hosts for non-admin and cloud metadata for all users', async function () {
+        const bobLogin = await httpRequest(baseUrl, '/auth/api/login', {
+            method: 'POST',
+            body: { username: 'bob', password: 'BobPassword123' },
+        });
+        expect(bobLogin.status).to.equal(200);
+        const bobCookie = bobLogin.cookie;
+
+        for (const blockedUrl of [
+            'http://127.0.0.1:8080',
+            'http://localhost:3001',
+            'http://169.254.169.254',
+            'http://10.0.0.1:8080',
+            'http://redis:6379',
+            'http://[::1]:8080',
+        ]) {
+            const putRes = await httpRequest(baseUrl, '/auth/api/notify', {
+                method: 'PUT',
+                cookie: bobCookie,
+                body: {
+                    apiBaseUrl: blockedUrl,
+                },
+            });
+            expect(
+                putRes.status,
+                `expected non-admin PUT blocked for ${blockedUrl}`,
+            ).to.equal(400);
+
+            const testRes = await httpRequest(
+                baseUrl,
+                '/auth/api/notify/test',
+                {
+                    method: 'POST',
+                    cookie: bobCookie,
+                    body: {
+                        botToken: '123456:TEST-TOKEN-BOB',
+                        chatId: '12345',
+                        apiBaseUrl: blockedUrl,
+                    },
+                },
+            );
+            expect(
+                testRes.status,
+                `expected non-admin test blocked for ${blockedUrl}`,
+            ).to.equal(400);
+        }
+
+        const bobPrivateProxy = await httpRequest(baseUrl, '/auth/api/notify', {
+            method: 'PUT',
+            cookie: bobCookie,
+            body: {
+                proxy: 'http://127.0.0.1:7890',
+            },
+        });
+        expect(bobPrivateProxy.status).to.equal(400);
+
+        // Cloud metadata is blocked even for admin
+        const adminMetadata = await httpRequest(baseUrl, '/auth/api/notify', {
+            method: 'PUT',
+            cookie: adminCookie,
+            body: {
+                apiBaseUrl: 'http://169.254.169.254',
+            },
+        });
+        expect(adminMetadata.status).to.equal(400);
+    });
+
+    it('25. ignores spoofed X-Forwarded-For headers when enforcing login rate limit', async function () {
+        for (let i = 0; i < 10; i++) {
+            const failRes = await httpRequest(baseUrl, '/auth/api/login', {
+                method: 'POST',
+                headers: {
+                    'X-Forwarded-For': `203.0.113.${i + 1}`,
+                },
+                body: {
+                    username: 'bob',
+                    password: 'WrongPassword!',
+                },
+            });
+            expect(failRes.status).to.equal(401);
+        }
+
+        const blockedRes = await httpRequest(baseUrl, '/auth/api/login', {
+            method: 'POST',
+            headers: {
+                'X-Forwarded-For': '198.51.100.99',
+            },
+            body: {
+                username: 'bob',
+                password: 'BobPassword123',
+            },
+        });
+        expect(blockedRes.status).to.equal(429);
+        expect(blockedRes.json?.error?.code).to.equal('TOO_MANY_ATTEMPTS');
+    });
 });

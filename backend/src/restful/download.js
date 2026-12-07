@@ -481,6 +481,17 @@ async function downloadSubscription(req, res) {
                 }),
             );
         } catch (err) {
+            if (err?.code === 'FORBIDDEN_SCRIPT_EXECUTION') {
+                failed(
+                    res,
+                    new RequestInvalidError(
+                        'FORBIDDEN_SCRIPT_EXECUTION',
+                        err.message,
+                    ),
+                    403,
+                );
+                return;
+            }
             $.notify(
                 `🌍 Sub-Store 下载订阅失败`,
                 `❌ 无法下载订阅：${name}！`,
@@ -839,6 +850,17 @@ async function downloadCollection(req, res) {
                 }),
             );
         } catch (err) {
+            if (err?.code === 'FORBIDDEN_SCRIPT_EXECUTION') {
+                failed(
+                    res,
+                    new RequestInvalidError(
+                        'FORBIDDEN_SCRIPT_EXECUTION',
+                        err.message,
+                    ),
+                    403,
+                );
+                return;
+            }
             $.notify(
                 `🌍 Sub-Store 下载组合订阅失败`,
                 `❌ 下载组合订阅错误：${name}！`,

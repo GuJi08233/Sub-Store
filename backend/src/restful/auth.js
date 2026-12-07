@@ -12,7 +12,7 @@ import { getPlatformFromHeaders } from '@/utils/user-agent';
 import { formatDateTime } from '@/utils';
 import { runWithUserContext } from '@/utils/user-store';
 import {
-    authenticateUser,
+    authenticateUserAsync,
     buildClearSessionCookieHeader,
     buildSessionCookieHeader,
     changeOwnPassword,
@@ -22,7 +22,9 @@ import {
     createUser,
     deleteCustomLink,
     deleteUser,
+    filterAllowedPublicQuery,
     getClientIp,
+    hasForbiddenPublicQueryOverride,
     isInitialized,
     listCustomLinks,
     listUsers,
@@ -34,6 +36,7 @@ import {
     updateUser,
     verifySessionCookie,
 } from '@/utils/auth';
+import { compileSafeRegex } from '@/utils/safe-regex';
 import {
     renderAccountPage,
     renderAdminPage,
@@ -65,6 +68,9 @@ function sendHtml(res, html, status = 200) {
     res.set({
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store, no-cache, must-revalidate',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'no-referrer',
     })
         .status(status)
         .send(html);
@@ -170,13 +176,7 @@ function getSubNodePrefix(sub) {
 }
 
 function compileExcludeRegex(pattern) {
-    const trimmed = String(pattern || '').trim();
-    if (!trimmed) return null;
-    try {
-        return new RegExp(trimmed, 'i');
-    } catch {
-        return null;
-    }
+    return compileSafeRegex(pattern, 'i');
 }
 
 function extractSubNamesFromNodeKeys(keys) {
@@ -235,6 +235,18 @@ async function fetchSubscriptionProxies(
 }
 
 async function handleUnifiedSubscription(req, res, next) {
+    if (hasForbiddenPublicQueryOverride(req.query)) {
+        failed(
+            res,
+            new RequestInvalidError(
+                'UNSUPPORTED_PUBLIC_QUERY_OVERRIDE',
+                '公开统一订阅链接不允许覆盖来源、代理或脚本参数',
+            ),
+            400,
+        );
+        return;
+    }
+
     const resolved = resolveCustomLinkByToken(req.params.token, {
         recordAccess: true,
     });
@@ -245,14 +257,15 @@ async function handleUnifiedSubscription(req, res, next) {
 
     const { link, owner } = resolved;
     const linkQuery = parseLinkQueryString(link.query);
+    const safeReqQuery = filterAllowedPublicQuery(req.query);
     const mergedQuery = {
         ...linkQuery,
-        ...(req.query || {}),
+        ...safeReqQuery,
     };
     const effectiveTarget =
         req.params.target ||
-        req.query?.target ||
-        req.query?.platform ||
+        safeReqQuery.target ||
+        safeReqQuery.platform ||
         link.target ||
         '';
 
@@ -473,7 +486,8 @@ export default function registerAuthRoutes($app) {
             const redirect =
                 typeof req.query?.redirect === 'string' &&
                 req.query.redirect.startsWith('/') &&
-                !req.query.redirect.startsWith('//')
+                !req.query.redirect.startsWith('//') &&
+                !req.query.redirect.startsWith('/\\')
                     ? req.query.redirect
                     : '/';
             res.redirect(redirect);
@@ -538,9 +552,10 @@ export default function registerAuthRoutes($app) {
         }
     });
 
-    $app.post('/auth/api/login', (req, res) => {
+    $app.post('/auth/api/login', async (req, res) => {
         const ip = getClientIp(req);
-        const rate = checkLoginRateLimit(ip);
+        const loginUsername = String(req.body?.username || '').trim();
+        const rate = checkLoginRateLimit(ip, loginUsername);
         if (!rate.allowed) {
             failed(
                 res,
@@ -554,13 +569,13 @@ export default function registerAuthRoutes($app) {
         }
 
         try {
-            const user = authenticateUser(req.body || {});
-            clearLoginFailures(ip);
+            const user = await authenticateUserAsync(req.body || {});
+            clearLoginFailures(ip, loginUsername);
             res.set('Set-Cookie', buildSessionCookieHeader(user, req));
             success(res, { user });
         } catch (err) {
             if (err?.statusCode === 401) {
-                recordLoginFailure(ip);
+                recordLoginFailure(ip, loginUsername);
             }
             sendAuthError(res, err);
         }
@@ -635,7 +650,9 @@ export default function registerAuthRoutes($app) {
             const user = requireSession(req, res);
             if (!user) return;
             try {
-                const updated = updateNotifyConfig(user.id, req.body || {});
+                const updated = updateNotifyConfig(user.id, req.body || {}, {
+                    allowPrivateHosts: user.role === 'admin',
+                });
                 success(res, updated);
             } catch (err) {
                 sendAuthError(res, err);
@@ -672,6 +689,7 @@ export default function registerAuthRoutes($app) {
                 chatId,
                 apiBaseUrl,
                 proxy,
+                allowPrivateHosts: user.role === 'admin',
                 text: `✅ Sub-Store Telegram 通知测试成功！\n账号：${
                     user.displayName || user.username
                 }\n时间：${formatDateTime(new Date())}`,

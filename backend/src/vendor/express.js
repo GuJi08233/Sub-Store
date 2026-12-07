@@ -7,7 +7,7 @@ import {
     NODE_CORS_ALLOWED_ORIGINS_ENV,
     resolveRuntimeCorsPolicy,
 } from '@/utils/cors';
-import { isAuthEnabled } from '@/utils/auth';
+import { getTrustedProxyHops, isAuthEnabled } from '@/utils/auth';
 
 export default function express({ substore: $, port, host }) {
     const { isNode } = ENV();
@@ -22,6 +22,8 @@ export default function express({ substore: $, port, host }) {
     );
 
     const authEnabled = isNode && isAuthEnabled();
+    const hasExplicitCorsConfig =
+        !isNode || corsPolicy.source !== 'default:node';
     const DEFAULT_HEADERS = {
         'Content-Type': 'text/plain;charset=UTF-8',
         'Access-Control-Allow-Methods': 'POST,GET,OPTIONS,PATCH,PUT,DELETE',
@@ -31,6 +33,13 @@ export default function express({ substore: $, port, host }) {
         'X-Powered-By': isNode
             ? eval('process.env.SUB_STORE_X_POWERED_BY') || 'Sub-Store'
             : 'Sub-Store',
+        ...(authEnabled
+            ? {
+                  'X-Content-Type-Options': 'nosniff',
+                  'X-Frame-Options': 'DENY',
+                  'Referrer-Policy': 'no-referrer',
+              }
+            : {}),
     };
 
     // node support
@@ -90,14 +99,20 @@ export default function express({ substore: $, port, host }) {
                           'Access-Control-Allow-Credentials': 'true',
                       },
                   }
-                : applyCors(origin, req.method);
-            if (
+                : authEnabled && origin && !hasExplicitCorsConfig
+                  ? {
+                        allowed: false,
+                        preflight: false,
+                        headers: {},
+                    }
+                  : applyCors(origin, req.method);
+            const explicitCorsAllowed =
                 authEnabled &&
                 !sameOriginInAuth &&
-                result.allowed &&
-                origin &&
-                !corsPolicy.wildcard
-            ) {
+                Boolean(origin) &&
+                hasExplicitCorsConfig &&
+                result.allowed;
+            if (explicitCorsAllowed && !corsPolicy.wildcard) {
                 result.headers['Access-Control-Allow-Credentials'] = 'true';
             }
             res.set({
@@ -111,6 +126,41 @@ export default function express({ substore: $, port, host }) {
             if (result.preflight) {
                 res.status(200).end();
                 return;
+            }
+            if (authEnabled) {
+                const secFetchSite = String(
+                    req.headers?.['sec-fetch-site'] || '',
+                )
+                    .trim()
+                    .toLowerCase();
+                const method = String(req.method || 'GET').toUpperCase();
+                const reqPath = req.path || '/';
+                const isPublicSubscriptionPath =
+                    /^\/(s|share)(\/|$)/.test(reqPath) ||
+                    /^\/u\/[^/]+\/download(\/|$)/.test(reqPath);
+                const isMutatingMethod = !['GET', 'HEAD', 'OPTIONS'].includes(
+                    method,
+                );
+                const isStateChangingGet =
+                    method === 'GET' &&
+                    /^(\/u\/[^/]+)?\/api\/(utils\/(backup|refresh)|sync(\/|$))/.test(
+                        reqPath,
+                    );
+                if (
+                    secFetchSite === 'cross-site' &&
+                    !isPublicSubscriptionPath &&
+                    (isMutatingMethod || isStateChangingGet) &&
+                    !explicitCorsAllowed
+                ) {
+                    res.status(403).json({
+                        status: 'failed',
+                        error: {
+                            code: 'CSRF_BLOCKED',
+                            message: '跨站请求已被安全策略拦截',
+                        },
+                    });
+                    return;
+                }
             }
             next();
         });
@@ -344,11 +394,25 @@ export default function express({ substore: $, port, host }) {
         if (!origin) return false;
         try {
             const parsed = new URL(stripWrappingQuotes(origin.trim()));
+            const trustedProxy = getTrustedProxyHops() > 0;
             const rawHost =
-                req.headers?.['x-forwarded-host'] || req.headers?.host || '';
+                (trustedProxy ? req.headers?.['x-forwarded-host'] : '') ||
+                req.headers?.host ||
+                '';
             const requestHost = `${rawHost}`.split(',')[0].trim().toLowerCase();
             if (!requestHost) return false;
-            return parsed.host.toLowerCase() === requestHost;
+            const xfProto = req.headers?.['x-forwarded-proto'];
+            const isHttps =
+                Boolean(req.secure) ||
+                (typeof xfProto === 'string' &&
+                    xfProto
+                        .split(',')
+                        .some((item) => item.trim().toLowerCase() === 'https'));
+            const expectedProtocol = isHttps ? 'https:' : 'http:';
+            return (
+                parsed.protocol === expectedProtocol &&
+                parsed.host.toLowerCase() === requestHost
+            );
         } catch {
             return false;
         }

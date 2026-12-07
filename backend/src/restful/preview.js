@@ -1,4 +1,4 @@
-import { InternalServerError } from './errors';
+import { InternalServerError, RequestInvalidError } from './errors';
 import { ProxyUtils } from '@/core/proxy-utils';
 import { findByName } from '@/utils/database';
 import { success, failed } from './response';
@@ -64,6 +64,17 @@ async function previewFile(req, res) {
             processed: normalizeClashYaml(processed?.$content ?? ''),
         });
     } catch (err) {
+        if (err?.code === 'FORBIDDEN_SCRIPT_EXECUTION') {
+            failed(
+                res,
+                new RequestInvalidError(
+                    'FORBIDDEN_SCRIPT_EXECUTION',
+                    err.message,
+                ),
+                403,
+            );
+            return;
+        }
         $.error(err.message ?? err);
         failed(
             res,
@@ -175,6 +186,17 @@ async function compareSub(req, res) {
         // produce
         success(res, { original, processed });
     } catch (err) {
+        if (err?.code === 'FORBIDDEN_SCRIPT_EXECUTION') {
+            failed(
+                res,
+                new RequestInvalidError(
+                    'FORBIDDEN_SCRIPT_EXECUTION',
+                    err.message,
+                ),
+                403,
+            );
+            return;
+        }
         if (shouldFallbackIgnoreFailedRemoteSub(mode)) {
             notifyIgnoreFailedRemoteSubFallback({
                 mode,
@@ -424,6 +446,17 @@ async function compareCollection(req, res) {
 
         success(res, { original, processed });
     } catch (err) {
+        if (err?.code === 'FORBIDDEN_SCRIPT_EXECUTION') {
+            failed(
+                res,
+                new RequestInvalidError(
+                    'FORBIDDEN_SCRIPT_EXECUTION',
+                    err.message,
+                ),
+                403,
+            );
+            return;
+        }
         if (shouldFallbackIgnoreFailedRemoteSub(collectionMode)) {
             notifyIgnoreFailedRemoteSubFallback({
                 mode: collectionMode,
