@@ -1685,4 +1685,99 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
         expect(blockedRes.status).to.equal(429);
         expect(blockedRes.json?.error?.code).to.equal('TOO_MANY_ATTEMPTS');
     });
+
+    it('26. parses and renames local subscription nodes via authenticated API', async function () {
+        const unauthParse = await httpRequest(
+            baseUrl,
+            '/auth/api/local-nodes/parse',
+            {
+                method: 'POST',
+                body: { content: 'ss://YWVzLTEyOC1nY206cGFzcw==@1.2.3.4:8388#HK' },
+            },
+        );
+        expect(unauthParse.status).to.equal(401);
+
+        const unauthRename = await httpRequest(
+            baseUrl,
+            '/auth/api/local-nodes/rename',
+            {
+                method: 'POST',
+                body: {
+                    raw: 'ss://YWVzLTEyOC1nY206cGFzcw==@1.2.3.4:8388#HK',
+                    name: 'HK-New',
+                },
+            },
+        );
+        expect(unauthRename.status).to.equal(401);
+
+        const vmessPayload = Buffer.from(
+            JSON.stringify({
+                v: '2',
+                ps: 'PopVPN US',
+                add: '185.204.1.10',
+                port: '443',
+                id: '11111111-2222-3333-4444-555555555555',
+                aid: '0',
+                scy: 'auto',
+                net: 'ws',
+                type: 'none',
+                host: 'cdn.example.com',
+                path: '/ws',
+                tls: 'tls',
+            }),
+        ).toString('base64');
+        const vmessLine = `vmess://${vmessPayload}`;
+        const ssLine =
+            'ss://YWVzLTEyOC1nY206cGFzcw==@2.3.4.5:8388#%E9%A6%99%E6%B8%AF01';
+
+        const parseRes = await httpRequest(
+            baseUrl,
+            '/auth/api/local-nodes/parse',
+            {
+                method: 'POST',
+                cookie: adminCookie,
+                body: {
+                    content: `${vmessLine}\n# invalid line\n${ssLine}`,
+                },
+            },
+        );
+        expect(parseRes.status).to.equal(200);
+        expect(parseRes.json?.data?.items).to.have.lengthOf(2);
+        expect(parseRes.json?.data?.invalidLines).to.have.lengthOf(1);
+        expect(parseRes.json?.data?.items[0]?.name).to.equal('PopVPN US');
+        expect(parseRes.json?.data?.items[0]?.type).to.equal('vmess');
+        expect(parseRes.json?.data?.items[1]?.name).to.equal('香港01');
+        expect(parseRes.json?.data?.items[1]?.type).to.equal('ss');
+
+        const renameRes = await httpRequest(
+            baseUrl,
+            '/auth/api/local-nodes/rename',
+            {
+                method: 'POST',
+                cookie: adminCookie,
+                body: {
+                    raw: vmessLine,
+                    name: '美国 洛杉矶',
+                },
+            },
+        );
+        expect(renameRes.status).to.equal(200);
+        expect(renameRes.json?.data?.item?.name).to.equal('美国 洛杉矶');
+        expect(renameRes.json?.data?.item?.server).to.equal('185.204.1.10');
+        expect(renameRes.json?.data?.item?.raw).to.match(/^vmess:\/\//);
+
+        const badRenameRes = await httpRequest(
+            baseUrl,
+            '/auth/api/local-nodes/rename',
+            {
+                method: 'POST',
+                cookie: adminCookie,
+                body: {
+                    raw: vmessLine,
+                    name: '   ',
+                },
+            },
+        );
+        expect(badRenameRes.status).to.equal(400);
+    });
 });

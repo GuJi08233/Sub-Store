@@ -38,6 +38,10 @@ import {
 } from '@/utils/auth';
 import { compileSafeRegex } from '@/utils/safe-regex';
 import {
+    parseLocalNodeEntries,
+    renameLocalNodeRaw,
+} from '@/utils/local-nodes';
+import {
     renderAccountPage,
     renderAdminPage,
     renderLoginPage,
@@ -817,6 +821,50 @@ export default function registerAuthRoutes($app) {
                 sendAuthError(res, err);
             }
         });
+    });
+
+    // Local subscription visual node parsing & lossless renaming
+    $app.post('/auth/api/local-nodes/parse', (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        const user = requireSession(req, res);
+        if (!user) return;
+        try {
+            const rawContent = req.body?.content;
+            if (
+                rawContent !== undefined &&
+                rawContent !== null &&
+                typeof rawContent !== 'string'
+            ) {
+                failed(
+                    res,
+                    new RequestInvalidError(
+                        'INVALID_CONTENT',
+                        '节点内容必须为文本字符串',
+                    ),
+                    400,
+                );
+                return;
+            }
+            const parsed = parseLocalNodeEntries(rawContent || '');
+            success(res, parsed);
+        } catch (err) {
+            sendAuthError(res, err);
+        }
+    });
+
+    $app.post('/auth/api/local-nodes/rename', (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        const user = requireSession(req, res);
+        if (!user) return;
+        try {
+            const result = renameLocalNodeRaw(
+                req.body?.raw,
+                req.body?.name,
+            );
+            success(res, result);
+        } catch (err) {
+            sendAuthError(res, err);
+        }
     });
 
     // Unified subscription link management

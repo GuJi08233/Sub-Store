@@ -58,7 +58,11 @@
     notify: null,
     notifyLoading: false,
     notifyBusy: false,
+
+    localEditor: null,
   };
+
+  var localNodeItemSeq = 0;
 
   var dom = {
     sidebar: document.getElementById('sidebar'),
@@ -1193,7 +1197,19 @@
           '</div>' +
 
           (isLocal
-            ? '<div class="sub-url-preview mono">本地节点（' + (sub.content ? sub.content.split(/\r?\n/).filter(Boolean).length : 0) + ' 行）</div>'
+            ? (function () {
+                if (poolInfo && poolInfo.status === 'ok' && Array.isArray(poolInfo.nodes) && poolInfo.nodes.length > 0) {
+                  var previewNames = poolInfo.nodes
+                    .slice(0, 3)
+                    .map(function (n) {
+                      return n.originalName || n.name || '(未命名)';
+                    })
+                    .join('、');
+                  var suffix = poolInfo.nodes.length > 3 ? ' 等 ' + poolInfo.nodes.length + ' 个节点' : '';
+                  return '<div class="sub-url-preview" title="' + escapeHtml(previewNames + suffix) + '">节点：' + escapeHtml(previewNames + suffix) + '</div>';
+                }
+                return '<div class="sub-url-preview mono">本地节点（' + (sub.content ? sub.content.split(/\r?\n/).filter(Boolean).length : 0) + ' 行）</div>';
+              })()
             : '<div class="sub-url-preview sub-url-copy mono" title="点击复制订阅链接：' + escapeHtml(firstUrl) + '" data-action="copy-text" data-copy="' + escapeHtml(firstUrl) + '" data-copy-msg="已复制订阅链接">' +
                 escapeHtml(firstUrl || '未填写链接') +
               '</div>') +
@@ -1500,6 +1516,7 @@
   }
 
   function closeModal() {
+    state.localEditor = null;
     dom.modalRoot.classList.add('hidden');
     dom.modalRoot.innerHTML = '';
   }
@@ -1577,9 +1594,517 @@
   function updateSubPrefixPreview() {
     var input = document.getElementById('subNodePrefixInput');
     var preview = document.getElementById('subPrefixPreview');
-    if (input && preview) {
-      preview.textContent = formatPrefixPreviewText(input.value || '');
+    var prefix = input ? input.value || '' : '';
+    if (preview) {
+      preview.textContent = formatPrefixPreviewText(prefix);
     }
+    var prefixEls = document.querySelectorAll('#localNodeEditorRoot .local-node-prefix');
+    prefixEls.forEach(function (el) {
+      el.textContent = prefix;
+      el.classList.toggle('hidden', !prefix);
+    });
+  }
+
+  /* -------------------- Local Node Visual Editor -------------------- */
+
+  function nextLocalNodeItemId() {
+    localNodeItemSeq += 1;
+    return 'ln-' + localNodeItemSeq;
+  }
+
+  function initLocalEditor(rawContent) {
+    var text = String(rawContent || '');
+    state.localEditor = {
+      mode: 'visual',
+      loading: false,
+      adding: false,
+      savingEdit: false,
+      error: null,
+      originalContent: text,
+      rawDraft: text,
+      dirty: false,
+      items: [],
+      invalidLines: [],
+      search: '',
+      showAdder: !text.trim(),
+      adderText: '',
+      adderError: '',
+      editingId: null,
+      editName: '',
+      editRaw: '',
+      editOrigName: '',
+      editOrigRaw: '',
+      editError: '',
+      requestSeq: 0,
+    };
+    return state.localEditor;
+  }
+
+  function serializeLocalEditorContent(ed) {
+    if (!ed) return '';
+    var lines = [];
+    for (var i = 0; i < ed.items.length; i++) {
+      if (ed.items[i] && ed.items[i].raw) lines.push(ed.items[i].raw);
+    }
+    for (var j = 0; j < ed.invalidLines.length; j++) {
+      if (ed.invalidLines[j] && ed.invalidLines[j].raw) lines.push(ed.invalidLines[j].raw);
+    }
+    return lines.join('\n');
+  }
+
+  function getLocalEditorCurrentContent() {
+    var ed = state.localEditor;
+    if (!ed) return '';
+    if (ed.mode === 'raw') {
+      var ta = document.getElementById('localNodeRawTextarea');
+      return ta ? ta.value : ed.rawDraft;
+    }
+    if (!ed.dirty) {
+      return ed.originalContent;
+    }
+    return serializeLocalEditorContent(ed);
+  }
+
+  async function parseLocalContentIntoEditor(rawContent, opts) {
+    var ed = state.localEditor;
+    if (!ed) return;
+    var text = String(rawContent || '');
+    var seq = ++ed.requestSeq;
+    ed.loading = true;
+    ed.error = null;
+    ed.editingId = null;
+    ed.editError = '';
+    renderLocalNodeEditor();
+
+    if (!text.trim()) {
+      ed.loading = false;
+      ed.items = [];
+      ed.invalidLines = [];
+      ed.showAdder = true;
+      renderLocalNodeEditor();
+      return;
+    }
+
+    try {
+      var parsed = await apiFetch('/auth/api/local-nodes/parse', {
+        method: 'POST',
+        body: { content: text },
+      });
+      if (state.localEditor !== ed || ed.requestSeq !== seq) return;
+      var parsedItems = Array.isArray(parsed && parsed.items) ? parsed.items : [];
+      var invalidLines = Array.isArray(parsed && parsed.invalidLines) ? parsed.invalidLines : [];
+      ed.items = parsedItems.map(function (item) {
+        return Object.assign({}, item, { id: nextLocalNodeItemId(), isNew: false });
+      });
+      ed.invalidLines = invalidLines;
+      ed.loading = false;
+      ed.error = null;
+      if (opts && opts.isInitial) {
+        ed.showAdder = ed.items.length === 0;
+      } else if (ed.items.length === 0) {
+        ed.showAdder = true;
+      }
+      renderLocalNodeEditor();
+    } catch (err) {
+      if (state.localEditor !== ed || ed.requestSeq !== seq) return;
+      ed.loading = false;
+      ed.error = err.message || '解析节点失败';
+      renderLocalNodeEditor();
+    }
+  }
+
+  async function appendLocalNodesFromAdder(opts) {
+    var ed = state.localEditor;
+    if (!ed || ed.adding) return { ok: false, added: 0, hasInvalid: false };
+    var adderTa = document.getElementById('localNodeAdderInput');
+    var rawText = adderTa ? adderTa.value : ed.adderText;
+    ed.adderText = rawText;
+
+    if (!rawText || !rawText.trim()) {
+      ed.adderError = '请先粘贴要新增的节点链接或配置';
+      renderLocalNodeEditor();
+      return { ok: false, added: 0, hasInvalid: false };
+    }
+
+    ed.adding = true;
+    ed.adderError = '';
+    renderLocalNodeEditor();
+
+    try {
+      var parsed = await apiFetch('/auth/api/local-nodes/parse', {
+        method: 'POST',
+        body: { content: rawText },
+      });
+      if (state.localEditor !== ed) return { ok: false, added: 0, hasInvalid: false };
+
+      var parsedItems = Array.isArray(parsed && parsed.items) ? parsed.items : [];
+      var invalidLines = Array.isArray(parsed && parsed.invalidLines) ? parsed.invalidLines : [];
+      ed.adding = false;
+
+      if (parsedItems.length === 0) {
+        ed.adderError = '未能解析出有效节点，请检查粘贴的链接或格式（支持 URI / Clash YAML / Base64 / Surge / Loon / QX）';
+        renderLocalNodeEditor();
+        return { ok: false, added: 0, hasInvalid: true };
+      }
+
+      parsedItems.forEach(function (item) {
+        ed.items.push(Object.assign({}, item, { id: nextLocalNodeItemId(), isNew: true }));
+      });
+      ed.dirty = true;
+      ed.rawDraft = serializeLocalEditorContent(ed);
+
+      if (invalidLines.length > 0) {
+        ed.adderText = invalidLines
+          .map(function (l) {
+            return l.raw;
+          })
+          .join('\n');
+        ed.adderError =
+          '已成功添加 ' + parsedItems.length + ' 个节点，但有 ' + invalidLines.length + ' 行无法识别，已保留在上方输入框供检查';
+        ed.showAdder = true;
+      } else {
+        ed.adderText = '';
+        ed.adderError = '';
+        ed.showAdder = false;
+      }
+
+      renderLocalNodeEditor();
+      var listEl = document.getElementById('localNodeListScroll');
+      if (listEl) listEl.scrollTop = listEl.scrollHeight;
+
+      if (!opts || !opts.silentToast) {
+        showToast('已新增 ' + parsedItems.length + ' 个节点，点击底部“保存并拉取节点”生效', 'ok');
+      }
+      return { ok: true, added: parsedItems.length, hasInvalid: invalidLines.length > 0 };
+    } catch (err) {
+      if (state.localEditor !== ed) return { ok: false, added: 0, hasInvalid: false };
+      ed.adding = false;
+      ed.adderError = '解析失败：' + (err.message || err);
+      renderLocalNodeEditor();
+      return { ok: false, added: 0, hasInvalid: true };
+    }
+  }
+
+  function startEditLocalNode(itemId) {
+    var ed = state.localEditor;
+    if (!ed) return;
+    var target = ed.items.find(function (item) {
+      return item.id === itemId;
+    });
+    if (!target) return;
+    ed.editingId = target.id;
+    ed.editName = target.name || '';
+    ed.editRaw = target.raw || '';
+    ed.editOrigName = target.name || '';
+    ed.editOrigRaw = target.raw || '';
+    ed.editError = '';
+    renderLocalNodeEditor();
+    var nameInput = document.getElementById('localNodeEditName');
+    if (nameInput) {
+      nameInput.focus();
+      nameInput.select();
+    }
+  }
+
+  function cancelEditLocalNode() {
+    var ed = state.localEditor;
+    if (!ed) return;
+    ed.editingId = null;
+    ed.editName = '';
+    ed.editRaw = '';
+    ed.editOrigName = '';
+    ed.editOrigRaw = '';
+    ed.editError = '';
+    renderLocalNodeEditor();
+  }
+
+  async function commitLocalNodeEdit() {
+    var ed = state.localEditor;
+    if (!ed || !ed.editingId || ed.savingEdit) return false;
+    var idx = ed.items.findIndex(function (item) {
+      return item.id === ed.editingId;
+    });
+    if (idx < 0) {
+      cancelEditLocalNode();
+      return true;
+    }
+
+    var nameEl = document.getElementById('localNodeEditName');
+    var rawEl = document.getElementById('localNodeEditRaw');
+    var newName = String(nameEl ? nameEl.value : ed.editName).trim();
+    var newRaw = String(rawEl ? rawEl.value : ed.editRaw).trim();
+    ed.editName = newName;
+    ed.editRaw = newRaw;
+
+    var nameChanged = newName !== String(ed.editOrigName || '').trim();
+    var rawChanged = newRaw !== String(ed.editOrigRaw || '').trim();
+
+    if (!nameChanged && !rawChanged) {
+      cancelEditLocalNode();
+      return true;
+    }
+    if (!newRaw) {
+      ed.editError = '原始节点内容不能为空（如需移除请点击删除）';
+      renderLocalNodeEditor();
+      return false;
+    }
+
+    ed.savingEdit = true;
+    ed.editError = '';
+    renderLocalNodeEditor();
+
+    try {
+      var prevIsNew = Boolean(ed.items[idx].isNew);
+      if (rawChanged) {
+        var parsed = await apiFetch('/auth/api/local-nodes/parse', {
+          method: 'POST',
+          body: { content: newRaw },
+        });
+        if (state.localEditor !== ed) return false;
+        var parsedItems = Array.isArray(parsed && parsed.items) ? parsed.items : [];
+        if (parsedItems.length === 0) {
+          ed.savingEdit = false;
+          ed.editError = '修改后的节点内容无法解析，请检查格式';
+          renderLocalNodeEditor();
+          return false;
+        }
+
+        if (parsedItems.length === 1) {
+          var updatedItem = parsedItems[0];
+          if (nameChanged && newName && updatedItem.name !== newName) {
+            var renamedRes = await apiFetch('/auth/api/local-nodes/rename', {
+              method: 'POST',
+              body: { raw: updatedItem.raw, name: newName },
+            });
+            if (state.localEditor !== ed) return false;
+            if (renamedRes && renamedRes.item) {
+              updatedItem = renamedRes.item;
+            }
+          }
+          ed.items[idx] = Object.assign({}, updatedItem, {
+            id: ed.items[idx].id,
+            isNew: prevIsNew,
+          });
+        } else {
+          var replacements = parsedItems.map(function (item) {
+            return Object.assign({}, item, { id: nextLocalNodeItemId(), isNew: true });
+          });
+          ed.items.splice.apply(ed.items, [idx, 1].concat(replacements));
+        }
+      } else {
+        if (!newName) {
+          ed.savingEdit = false;
+          ed.editError = '节点名称不能为空';
+          renderLocalNodeEditor();
+          return false;
+        }
+        var renameRes = await apiFetch('/auth/api/local-nodes/rename', {
+          method: 'POST',
+          body: { raw: ed.editOrigRaw, name: newName },
+        });
+        if (state.localEditor !== ed) return false;
+        if (renameRes && renameRes.item) {
+          ed.items[idx] = Object.assign({}, renameRes.item, {
+            id: ed.items[idx].id,
+            isNew: prevIsNew,
+          });
+        }
+      }
+
+      ed.dirty = true;
+      ed.rawDraft = serializeLocalEditorContent(ed);
+      ed.savingEdit = false;
+      ed.editingId = null;
+      ed.editError = '';
+      renderLocalNodeEditor();
+      showToast('节点修改已应用，点击底部“保存并拉取节点”生效', 'ok');
+      return true;
+    } catch (err) {
+      if (state.localEditor !== ed) return false;
+      ed.savingEdit = false;
+      ed.editError = err.message || '更新节点失败';
+      renderLocalNodeEditor();
+      return false;
+    }
+  }
+
+  function renderLocalNodeEditor() {
+    var root = document.getElementById('localNodeEditorRoot');
+    var ed = state.localEditor;
+    if (!root || !ed) return;
+
+    var prefixInput = document.getElementById('subNodePrefixInput');
+    var currentPrefix = prefixInput ? prefixInput.value || '' : '';
+
+    var barHtml =
+      '<div class="local-editor-bar">' +
+        '<div class="local-editor-title">' +
+          '<label>本地节点列表</label>' +
+          '<span class="badge ' + (ed.items.length > 0 ? 'badge-ok' : 'badge-muted') + '">' +
+            (ed.loading ? '解析中…' : ed.items.length + ' 个节点') +
+          '</span>' +
+          (ed.dirty ? '<span class="badge badge-warn">有未保存修改</span>' : '') +
+        '</div>' +
+        '<div class="local-editor-controls">' +
+          (ed.mode === 'visual'
+            ? '<button class="btn btn-primary btn-sm" type="button" data-action="local-toggle-adder">' +
+                (ed.showAdder ? '收起新增' : '+ 新增节点') +
+              '</button>'
+            : '') +
+          '<div class="local-mode-switch">' +
+            '<button class="local-mode-btn' + (ed.mode === 'visual' ? ' active' : '') + '" type="button" data-action="local-switch-mode" data-mode="visual">可视化列表</button>' +
+            '<button class="local-mode-btn' + (ed.mode === 'raw' ? ' active' : '') + '" type="button" data-action="local-switch-mode" data-mode="raw">源码模式</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+
+    if (ed.mode === 'raw') {
+      root.innerHTML =
+        barHtml +
+        '<textarea class="textarea mono" id="localNodeRawTextarea" name="content" style="min-height:180px;" placeholder="vless://...&#10;vmess://...&#10;ss://...">' +
+          escapeHtml(ed.rawDraft) +
+        '</textarea>' +
+        '<div class="field-hint">源码模式支持直接粘贴/编辑 URI、Clash YAML、Base64、Surge/Loon/QX，切回“可视化列表”会自动解析展示。</div>';
+      return;
+    }
+
+    var bodyHtml = '';
+
+    if (ed.showAdder) {
+      bodyHtml +=
+        '<div class="local-node-adder">' +
+          '<div class="local-node-adder-head">' +
+            '<span class="local-node-adder-title">+ 新增节点（追加到当前订阅）</span>' +
+            (ed.items.length > 0
+              ? '<button class="btn btn-sm" type="button" data-action="local-toggle-adder">收起</button>'
+              : '') +
+          '</div>' +
+          '<textarea class="textarea mono" id="localNodeAdderInput" style="min-height:88px;" placeholder="粘贴一个或多个节点（支持 vmess://、vless://、ss://、trojan://、hy2://、Clash YAML、Base64 等）">' +
+            escapeHtml(ed.adderText) +
+          '</textarea>' +
+          (ed.adderError ? '<div class="local-inline-err">' + escapeHtml(ed.adderError) + '</div>' : '') +
+          '<div class="local-node-adder-actions">' +
+            '<span class="field-hint" style="margin:0;">新增后会自动解析名称与协议并追加到下方列表</span>' +
+            '<button class="btn btn-primary btn-sm" type="button" data-action="local-add-nodes"' + (ed.adding ? ' disabled' : '') + '>' +
+              (ed.adding ? '解析添加中…' : '解析并添加到列表') +
+            '</button>' +
+          '</div>' +
+        '</div>';
+    }
+
+    if (ed.loading) {
+      bodyHtml +=
+        '<div class="local-node-list"><div class="local-node-empty">正在解析已有节点名称与协议信息…</div></div>';
+    } else if (ed.error) {
+      bodyHtml +=
+        '<div class="local-inline-err" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+          '<span>节点解析失败：' + escapeHtml(ed.error) + '</span>' +
+          '<div style="display:flex;gap:6px;">' +
+            '<button class="btn btn-sm" type="button" data-action="local-retry-parse">重试解析</button>' +
+            '<button class="btn btn-sm" type="button" data-action="local-switch-mode" data-mode="raw">切到源码模式</button>' +
+          '</div>' +
+        '</div>';
+    } else if (ed.items.length === 0) {
+      bodyHtml +=
+        '<div class="local-node-list"><div class="local-node-empty">当前还没有节点，请在上方粘贴节点链接并点击“解析并添加到列表”。</div></div>';
+    } else {
+      if (ed.items.length >= 5) {
+        bodyHtml +=
+          '<div class="local-node-search-row">' +
+            '<input id="localNodeSearchInput" class="input" type="search" placeholder="筛选已有节点（名称、地址或协议）…" value="' + escapeHtml(ed.search) + '" />' +
+          '</div>';
+      }
+
+      var q = String(ed.search || '').trim().toLowerCase();
+      var visibleItems = [];
+      for (var i = 0; i < ed.items.length; i++) {
+        var it = ed.items[i];
+        if (
+          !q ||
+          String(it.name || '').toLowerCase().indexOf(q) !== -1 ||
+          String(it.server || '').toLowerCase().indexOf(q) !== -1 ||
+          String(it.type || '').toLowerCase().indexOf(q) !== -1
+        ) {
+          visibleItems.push({ item: it, index: i });
+        }
+      }
+
+      bodyHtml += '<div class="local-node-list" id="localNodeListScroll">';
+      if (visibleItems.length === 0) {
+        bodyHtml += '<div class="local-node-empty">没有匹配“' + escapeHtml(ed.search) + '”的节点</div>';
+      } else {
+        for (var k = 0; k < visibleItems.length; k++) {
+          var item = visibleItems[k].item;
+          var idxNum = visibleItems[k].index + 1;
+          var isEditing = ed.editingId === item.id;
+          var protoClass = 'proto-' + String(item.type || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+
+          bodyHtml +=
+            '<div class="local-node-item' + (item.isNew ? ' is-new' : '') + (isEditing ? ' is-editing' : '') + '">' +
+              '<div class="local-node-row">' +
+                '<span class="local-node-index">#' + idxNum + '</span>' +
+                '<div class="local-node-main">' +
+                  '<div class="local-node-name-line">' +
+                    '<span class="local-node-name">' +
+                      '<span class="local-node-prefix' + (currentPrefix ? '' : ' hidden') + '">' + escapeHtml(currentPrefix) + '</span>' +
+                      escapeHtml(item.name || '(未命名节点)') +
+                    '</span>' +
+                    (item.isNew ? '<span class="badge badge-ok">新增</span>' : '') +
+                  '</div>' +
+                  '<div class="node-meta">' +
+                    '<span class="proto-badge ' + protoClass + '">' + escapeHtml(item.type || 'unknown') + '</span>' +
+                    '<span class="mono">' + escapeHtml(item.server || '-') + (item.port ? ':' + escapeHtml(item.port) : '') + '</span>' +
+                    (item.network ? '<span class="mini-tag">' + escapeHtml(item.network) + '</span>' : '') +
+                    (item.tls ? '<span class="mini-tag">TLS</span>' : '') +
+                    (item.udp ? '<span class="mini-tag">UDP</span>' : '') +
+                  '</div>' +
+                '</div>' +
+                '<div class="local-node-actions">' +
+                  '<button class="btn btn-sm" type="button" data-action="' + (isEditing ? 'local-cancel-edit' : 'local-edit-node') + '" data-node-id="' + escapeHtml(item.id) + '">' +
+                    (isEditing ? '收起' : '编辑') +
+                  '</button>' +
+                  '<button class="btn btn-sm" type="button" data-action="local-copy-node" data-node-id="' + escapeHtml(item.id) + '">复制</button>' +
+                  '<button class="btn btn-sm btn-danger-outline" type="button" data-action="local-delete-node" data-node-id="' + escapeHtml(item.id) + '">删除</button>' +
+                '</div>' +
+              '</div>' +
+              (isEditing
+                ? '<div class="local-node-edit-box">' +
+                    '<div class="field">' +
+                      '<label>节点名称</label>' +
+                      '<input id="localNodeEditName" class="input" type="text" placeholder="输入新的节点名称" value="' + escapeHtml(ed.editName) + '" />' +
+                      '<div class="field-hint">修改名称会自动回写至该节点配置中（保留原有协议与参数）。</div>' +
+                    '</div>' +
+                    '<div class="field">' +
+                      '<label>原始节点链接 / 配置（可选修改）</label>' +
+                      '<textarea id="localNodeEditRaw" class="textarea mono" style="min-height:76px;">' + escapeHtml(ed.editRaw) + '</textarea>' +
+                    '</div>' +
+                    (ed.editError ? '<div class="local-inline-err">' + escapeHtml(ed.editError) + '</div>' : '') +
+                    '<div class="local-node-edit-actions">' +
+                      '<button class="btn btn-sm" type="button" data-action="local-cancel-edit"' + (ed.savingEdit ? ' disabled' : '') + '>取消</button>' +
+                      '<button class="btn btn-primary btn-sm" type="button" data-action="local-save-edit"' + (ed.savingEdit ? ' disabled' : '') + '>' +
+                        (ed.savingEdit ? '应用中…' : '应用修改') +
+                      '</button>' +
+                    '</div>' +
+                  '</div>'
+                : '') +
+            '</div>';
+        }
+      }
+      bodyHtml += '</div>';
+    }
+
+    if (ed.invalidLines.length > 0) {
+      bodyHtml +=
+        '<div class="local-invalid-banner">' +
+          '<span>检测到 ' + ed.invalidLines.length + ' 行未识别的原始内容，可在“源码模式”查看。</span>' +
+          '<div style="display:flex;gap:6px;">' +
+            '<button class="btn btn-sm" type="button" data-action="local-switch-mode" data-mode="raw">查看源码</button>' +
+            '<button class="btn btn-sm btn-danger-outline" type="button" data-action="local-clear-invalid">清理未识别行</button>' +
+          '</div>' +
+        '</div>';
+    }
+
+    root.innerHTML = barHtml + bodyHtml;
   }
 
   function openSubModal(existingSub) {
@@ -1588,6 +2113,9 @@
     var displayName = existingSub ? existingSub.displayName || existingSub.name : '';
     var nodePrefix = existingSub && typeof existingSub.nodePrefix === 'string' ? existingSub.nodePrefix : '';
     var excludeFilter = existingSub && typeof existingSub.excludeFilter === 'string' ? existingSub.excludeFilter : '';
+    var initialLocalContent = existingSub ? existingSub.content || '' : '';
+
+    initLocalEditor(initialLocalContent);
 
     openModal(
       '<div class="modal-header">' +
@@ -1629,8 +2157,7 @@
           '<textarea class="textarea mono" name="url" placeholder="https://example.com/sub?token=...">' + escapeHtml(existingSub ? existingSub.url || '' : '') + '</textarea>' +
         '</div>' +
         '<div class="field' + (source === 'remote' ? ' hidden' : '') + '" id="subLocalField">' +
-          '<label>节点内容（支持 URI / Clash YAML / Base64）</label>' +
-          '<textarea class="textarea mono" name="content" style="min-height:150px;" placeholder="vless://...&#10;ss://...">' + escapeHtml(existingSub ? existingSub.content || '' : '') + '</textarea>' +
+          '<div id="localNodeEditorRoot" class="local-editor"></div>' +
         '</div>' +
         '<details class="advanced-box">' +
           '<summary>高级选项（User-Agent / 拉取代理 / 内部标识）</summary>' +
@@ -1669,6 +2196,11 @@
       '</form>',
       true,
     );
+
+    renderLocalNodeEditor();
+    if (initialLocalContent.trim()) {
+      parseLocalContentIntoEditor(initialLocalContent, { isInitial: true });
+    }
   }
 
   function openPreviewSubModal(subName) {
@@ -1724,6 +2256,9 @@
       '</div>' +
       body +
       '<div class="modal-footer">' +
+        (subObj && subObj.source === 'local'
+          ? '<button class="btn" type="button" data-action="open-edit-sub-from-preview" data-sub-name="' + escapeHtml(subName) + '">编辑 / 新增节点</button>'
+          : '') +
         '<button class="btn" type="button" data-action="refresh-preview-sub" data-sub-name="' + escapeHtml(subName) + '">↻ 重新拉取</button>' +
         '<button class="btn btn-primary" type="button" data-action="pick-sub-in-export" data-sub-name="' + escapeHtml(subName) + '">去统一出口勾选</button>' +
       '</div>',
@@ -2108,6 +2643,131 @@
       segBtns.forEach(function (btn) {
         btn.classList.toggle('active', btn.dataset.source === src);
       });
+      if (src === 'local') {
+        if (!state.localEditor) initLocalEditor('');
+        renderLocalNodeEditor();
+      }
+      return;
+    }
+
+    if (action === 'local-switch-mode') {
+      var edMode = state.localEditor;
+      if (!edMode) return;
+      var targetMode = el.dataset.mode === 'raw' ? 'raw' : 'visual';
+      if (edMode.mode === targetMode) return;
+      if (targetMode === 'raw') {
+        edMode.rawDraft = getLocalEditorCurrentContent();
+        edMode.editingId = null;
+        edMode.editError = '';
+        edMode.mode = 'raw';
+        renderLocalNodeEditor();
+      } else {
+        var rawTa = document.getElementById('localNodeRawTextarea');
+        var nextRawText = rawTa ? rawTa.value : edMode.rawDraft;
+        edMode.rawDraft = nextRawText;
+        if (nextRawText !== edMode.originalContent) {
+          edMode.dirty = true;
+        }
+        edMode.mode = 'visual';
+        parseLocalContentIntoEditor(nextRawText, { isInitial: false });
+      }
+      return;
+    }
+
+    if (action === 'local-toggle-adder') {
+      var edAdder = state.localEditor;
+      if (!edAdder) return;
+      edAdder.showAdder = !edAdder.showAdder;
+      edAdder.adderError = '';
+      renderLocalNodeEditor();
+      if (edAdder.showAdder) {
+        var adderEl = document.getElementById('localNodeAdderInput');
+        if (adderEl) adderEl.focus();
+      }
+      return;
+    }
+
+    if (action === 'local-add-nodes') {
+      appendLocalNodesFromAdder();
+      return;
+    }
+
+    if (action === 'local-edit-node') {
+      startEditLocalNode(el.dataset.nodeId);
+      return;
+    }
+
+    if (action === 'local-cancel-edit') {
+      cancelEditLocalNode();
+      return;
+    }
+
+    if (action === 'local-save-edit') {
+      commitLocalNodeEdit();
+      return;
+    }
+
+    if (action === 'local-copy-node') {
+      var edCopy = state.localEditor;
+      if (!edCopy) return;
+      var copyTarget = edCopy.items.find(function (item) {
+        return item.id === el.dataset.nodeId;
+      });
+      if (copyTarget && copyTarget.raw) {
+        copyText(copyTarget.raw, '已复制节点链接');
+      }
+      return;
+    }
+
+    if (action === 'local-delete-node') {
+      var edDel = state.localEditor;
+      if (!edDel) return;
+      var delNodeId = el.dataset.nodeId;
+      var removedItem = edDel.items.find(function (item) {
+        return item.id === delNodeId;
+      });
+      if (!removedItem) return;
+      edDel.items = edDel.items.filter(function (item) {
+        return item.id !== delNodeId;
+      });
+      if (edDel.editingId === delNodeId) {
+        edDel.editingId = null;
+        edDel.editError = '';
+      }
+      edDel.dirty = true;
+      edDel.rawDraft = serializeLocalEditorContent(edDel);
+      if (edDel.items.length === 0) {
+        edDel.showAdder = true;
+      }
+      renderLocalNodeEditor();
+      showToast('已移除节点“' + (removedItem.name || '未命名节点') + '”（保存后生效）', 'info');
+      return;
+    }
+
+    if (action === 'local-clear-invalid') {
+      var edClr = state.localEditor;
+      if (!edClr) return;
+      edClr.invalidLines = [];
+      edClr.dirty = true;
+      edClr.rawDraft = serializeLocalEditorContent(edClr);
+      renderLocalNodeEditor();
+      showToast('已清理未识别行（保存后生效）', 'info');
+      return;
+    }
+
+    if (action === 'local-retry-parse') {
+      var edRetry = state.localEditor;
+      if (!edRetry) return;
+      parseLocalContentIntoEditor(edRetry.rawDraft, { isInitial: false });
+      return;
+    }
+
+    if (action === 'open-edit-sub-from-preview') {
+      var previewEditName = el.dataset.subName;
+      var previewSubObj = state.subs.find(function (s) {
+        return s.name === previewEditName;
+      });
+      if (previewSubObj) openSubModal(previewSubObj);
       return;
     }
 
@@ -2390,6 +3050,34 @@
       updateSubPrefixPreview();
       return;
     }
+    if (target.id === 'localNodeSearchInput' && state.localEditor) {
+      var lPos = target.selectionStart;
+      state.localEditor.search = target.value;
+      renderLocalNodeEditor();
+      var nextLocalSearch = document.getElementById('localNodeSearchInput');
+      if (nextLocalSearch) {
+        nextLocalSearch.focus();
+        if (typeof lPos === 'number') nextLocalSearch.setSelectionRange(lPos, lPos);
+      }
+      return;
+    }
+    if (target.id === 'localNodeAdderInput' && state.localEditor) {
+      state.localEditor.adderText = target.value;
+      return;
+    }
+    if (target.id === 'localNodeEditName' && state.localEditor) {
+      state.localEditor.editName = target.value;
+      return;
+    }
+    if (target.id === 'localNodeEditRaw' && state.localEditor) {
+      state.localEditor.editRaw = target.value;
+      return;
+    }
+    if (target.id === 'localNodeRawTextarea' && state.localEditor) {
+      state.localEditor.rawDraft = target.value;
+      state.localEditor.dirty = true;
+      return;
+    }
     if (target.id === 'subsSearchInput') {
       var sPos = target.selectionStart;
       state.subsSearch = target.value;
@@ -2464,6 +3152,31 @@
       var subUserinfo = String(sfd.get('subUserinfo') || '').trim();
       var passThroughUA = Boolean(sfd.get('passThroughUA'));
 
+      if (source === 'local' && state.localEditor) {
+        var edSubmit = state.localEditor;
+        if (edSubmit.mode === 'visual') {
+          if (edSubmit.loading || edSubmit.adding || edSubmit.savingEdit) {
+            showToast('节点正在处理中，请稍候片刻再保存', 'info');
+            return;
+          }
+          if (edSubmit.editingId) {
+            var editApplied = await commitLocalNodeEdit();
+            if (!editApplied) return;
+          }
+          var pendingAdderEl = document.getElementById('localNodeAdderInput');
+          var pendingAdderText = pendingAdderEl ? pendingAdderEl.value : edSubmit.adderText;
+          if (pendingAdderText && pendingAdderText.trim()) {
+            edSubmit.adderText = pendingAdderText;
+            var addRes = await appendLocalNodesFromAdder({ silentToast: true });
+            if (!addRes.ok || addRes.hasInvalid) {
+              showToast('新增节点框中有未能识别的内容，请检查后再保存', 'err');
+              return;
+            }
+          }
+        }
+        content = getLocalEditorCurrentContent();
+      }
+
       if (!displayName) {
         showToast('请输入订阅名称', 'err');
         return;
@@ -2473,7 +3186,7 @@
         return;
       }
       if (source === 'local' && !content.trim()) {
-        showToast('请输入本地节点内容', 'err');
+        showToast('请至少添加一个本地节点', 'err');
         return;
       }
 
@@ -2661,7 +3374,20 @@
   });
 
   window.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && e.target && e.target.id === 'localNodeEditName') {
+      e.preventDefault();
+      commitLocalNodeEdit();
+      return;
+    }
+    if (e.key === 'Enter' && e.target && e.target.id === 'localNodeSearchInput') {
+      e.preventDefault();
+      return;
+    }
     if (e.key === 'Escape' && !dom.modalRoot.classList.contains('hidden')) {
+      if (state.localEditor && state.localEditor.editingId) {
+        cancelEditLocalNode();
+        return;
+      }
       closeModal();
       return;
     }
