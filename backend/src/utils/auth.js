@@ -15,6 +15,24 @@ import { findShareToken } from '@/restful/token';
 import { validateSafeRegexPattern } from '@/utils/safe-regex';
 
 export const SESSION_COOKIE_NAME = 'sub_store_session';
+export const API_KEY_PREFIX = 'ssak_';
+export const VALID_API_KEY_SCOPE_MODES = ['none', 'selected', 'all'];
+export const VALID_API_KEY_ACTIONS = ['read', 'write', 'create', 'delete'];
+export const MAX_API_KEYS_PER_USER = 50;
+export const VALID_API_KEY_SUB_EXTRA_FIELDS = [
+    'displayName',
+    'nodePrefix',
+    'excludeFilter',
+];
+export const DEFAULT_API_KEY_WRITE_RATE_LIMIT_PER_HOUR = 60;
+export const DEFAULT_API_KEY_READ_RATE_LIMIT_PER_HOUR = 600;
+export const MAX_API_KEY_WRITE_RATE_LIMIT_PER_HOUR = 10000;
+export const MAX_API_KEY_READ_RATE_LIMIT_PER_HOUR = 100000;
+export const DEFAULT_API_KEY_RATE_LIMIT_PER_HOUR =
+    DEFAULT_API_KEY_WRITE_RATE_LIMIT_PER_HOUR;
+export const MAX_API_KEY_RATE_LIMIT_PER_HOUR =
+    MAX_API_KEY_WRITE_RATE_LIMIT_PER_HOUR;
+export const MAX_API_KEY_ALLOWED_IPS = 50;
 export const VALID_LINK_SOURCE_TYPES = ['all', 'sub', 'col', 'file'];
 export const VALID_SELECTION_MODES = ['all', 'selected', 'subs'];
 export const FORBIDDEN_PUBLIC_QUERY_KEYS = new Set([
@@ -133,6 +151,7 @@ function createDefaultAuthData() {
         sessionSecret: crypto.randomBytes(32).toString('hex'),
         users: [],
         customLinks: [],
+        apiKeys: [],
     };
 }
 
@@ -156,6 +175,62 @@ function normalizeAuthData(raw) {
                   excludedNodes: normalizeNodeKeyList(link?.excludedNodes),
                   excludeFilter: normalizeExcludeFilter(link?.excludeFilter),
               }))
+            : [],
+        apiKeys: Array.isArray(raw.apiKeys)
+            ? raw.apiKeys.map((item) => {
+                  const writeRateLimitPerHour = normalizeApiKeyRateLimit(
+                      item?.writeRateLimitPerHour ?? item?.rateLimitPerHour,
+                      {
+                          strict: false,
+                          defaultLimit:
+                              DEFAULT_API_KEY_WRITE_RATE_LIMIT_PER_HOUR,
+                          maxLimit: MAX_API_KEY_WRITE_RATE_LIMIT_PER_HOUR,
+                          label: '写接口限流阈值',
+                      },
+                  );
+                  const readRateLimitPerHour = normalizeApiKeyRateLimit(
+                      item?.readRateLimitPerHour,
+                      {
+                          strict: false,
+                          defaultLimit:
+                              DEFAULT_API_KEY_READ_RATE_LIMIT_PER_HOUR,
+                          maxLimit: MAX_API_KEY_READ_RATE_LIMIT_PER_HOUR,
+                          label: '读接口限流阈值',
+                      },
+                  );
+                  return {
+                      ...item,
+                      permissions: normalizeApiKeyPermissions(
+                          item?.permissions,
+                          { strict: false },
+                      ),
+                      writeRateLimitPerHour,
+                      readRateLimitPerHour,
+                      rateLimitPerHour: writeRateLimitPerHour,
+                      allowedIps: normalizeApiKeyAllowedIps(item?.allowedIps, {
+                          strict: false,
+                      }),
+                      enabled: item?.enabled !== false,
+                      expiresAt:
+                          typeof item?.expiresAt === 'number' &&
+                          Number.isFinite(item.expiresAt) &&
+                          item.expiresAt > 0
+                              ? Math.floor(item.expiresAt)
+                              : null,
+                      useCount:
+                          typeof item?.useCount === 'number' &&
+                          Number.isFinite(item.useCount) &&
+                          item.useCount >= 0
+                              ? Math.floor(item.useCount)
+                              : 0,
+                      lastUsedAt:
+                          typeof item?.lastUsedAt === 'number' &&
+                          Number.isFinite(item.lastUsedAt) &&
+                          item.lastUsedAt > 0
+                              ? Math.floor(item.lastUsedAt)
+                              : null,
+                  };
+              })
             : [],
     };
 }
@@ -520,6 +595,7 @@ export function deleteUser(userId, actorId) {
     auth.customLinks = auth.customLinks.filter(
         (link) => link.userId !== userId,
     );
+    auth.apiKeys = auth.apiKeys.filter((item) => item.userId !== userId);
     persistAuthData(auth);
 
     stopUserArtifactCronJobs(userId);
@@ -1095,6 +1171,17 @@ export function deleteCustomLink(userId, linkId) {
         throw makeHttpError(404, 'LINK_NOT_FOUND', '统一订阅链接不存在');
     }
     const [removed] = auth.customLinks.splice(index, 1);
+    for (const apiKey of auth.apiKeys) {
+        if (apiKey.userId !== userId) continue;
+        const linkScope = apiKey.permissions?.links;
+        if (linkScope && Array.isArray(linkScope.ids)) {
+            const nextIds = linkScope.ids.filter((id) => id !== linkId);
+            if (nextIds.length !== linkScope.ids.length) {
+                linkScope.ids = nextIds;
+                apiKey.updatedAt = Date.now();
+            }
+        }
+    }
     persistAuthData(auth);
     return { ...removed };
 }
@@ -1138,4 +1225,1025 @@ export function findShareTokenOwner({ token, pathname, type, name } = {}) {
         }
     }
     return null;
+}
+
+/* -------------------- Scoped API Keys -------------------- */
+
+function hashApiKeySecret(rawSecret) {
+    const crypto = getCrypto();
+    return crypto
+        .createHash('sha256')
+        .update(String(rawSecret || ''), 'utf8')
+        .digest('hex');
+}
+
+function generateApiKeySecret() {
+    const secret = `${API_KEY_PREFIX}${createRandomToken(32)}`;
+    return {
+        secret,
+        keyHash: hashApiKeySecret(secret),
+        keyPrefix: secret.slice(0, 12),
+        keyLast4: secret.slice(-4),
+    };
+}
+
+function sanitizeApiKey(record) {
+    if (!record) return null;
+    const { keyHash, ...rest } = record;
+    const prefix = typeof rest.keyPrefix === 'string' ? rest.keyPrefix : '';
+    const last4 = typeof rest.keyLast4 === 'string' ? rest.keyLast4 : '';
+    const writeRateLimitPerHour = normalizeApiKeyRateLimit(
+        rest.writeRateLimitPerHour ?? rest.rateLimitPerHour,
+        {
+            strict: false,
+            defaultLimit: DEFAULT_API_KEY_WRITE_RATE_LIMIT_PER_HOUR,
+            maxLimit: MAX_API_KEY_WRITE_RATE_LIMIT_PER_HOUR,
+            label: '写接口限流阈值',
+        },
+    );
+    const readRateLimitPerHour = normalizeApiKeyRateLimit(
+        rest.readRateLimitPerHour,
+        {
+            strict: false,
+            defaultLimit: DEFAULT_API_KEY_READ_RATE_LIMIT_PER_HOUR,
+            maxLimit: MAX_API_KEY_READ_RATE_LIMIT_PER_HOUR,
+            label: '读接口限流阈值',
+        },
+    );
+    return {
+        ...rest,
+        permissions: normalizeApiKeyPermissions(rest.permissions, {
+            strict: false,
+        }),
+        writeRateLimitPerHour,
+        readRateLimitPerHour,
+        rateLimitPerHour: writeRateLimitPerHour,
+        allowedIps: normalizeApiKeyAllowedIps(rest.allowedIps, {
+            strict: false,
+        }),
+        maskedKey: prefix || last4 ? `${prefix}••••${last4}` : '••••',
+    };
+}
+
+function parseIpv4ToBigInt(ip) {
+    const parts = String(ip || '').split('.');
+    if (parts.length !== 4) return null;
+    let value = 0n;
+    for (const part of parts) {
+        if (!/^\d{1,3}$/.test(part)) return null;
+        if (part.length > 1 && part.startsWith('0')) return null;
+        const num = Number(part);
+        if (num < 0 || num > 255) return null;
+        value = (value << 8n) + BigInt(num);
+    }
+    return value;
+}
+
+function expandIpv6ToHextets(rawIp) {
+    let ip = String(rawIp || '').trim().toLowerCase();
+    const zoneIdx = ip.indexOf('%');
+    if (zoneIdx >= 0) ip = ip.slice(0, zoneIdx);
+    if (!ip) return null;
+
+    // Handle IPv4-embedded suffix (e.g. ::ffff:192.0.2.128)
+    const lastColon = ip.lastIndexOf(':');
+    if (lastColon >= 0 && ip.includes('.')) {
+        const ipv4Part = ip.slice(lastColon + 1);
+        const v4 = parseIpv4ToBigInt(ipv4Part);
+        if (v4 === null) return null;
+        const hi = Number((v4 >> 16n) & 0xffffn).toString(16);
+        const lo = Number(v4 & 0xffffn).toString(16);
+        ip = `${ip.slice(0, lastColon)}:${hi}:${lo}`;
+    }
+
+    const halves = ip.split('::');
+    if (halves.length > 2) return null;
+    const left = halves[0] ? halves[0].split(':') : [];
+    const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+
+    let full;
+    if (halves.length === 2) {
+        const missing = 8 - (left.length + right.length);
+        if (missing < 1) return null;
+        full = [...left, ...new Array(missing).fill('0'), ...right];
+    } else {
+        if (left.length !== 8) return null;
+        full = left;
+    }
+
+    const out = [];
+    for (const seg of full) {
+        if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+        out.push(parseInt(seg, 16));
+    }
+    return out;
+}
+
+function parseIpv6ToBigInt(ip) {
+    const hextets = expandIpv6ToHextets(ip);
+    if (!hextets) return null;
+    let value = 0n;
+    for (const h of hextets) {
+        value = (value << 16n) + BigInt(h);
+    }
+    return value;
+}
+
+export function normalizeIpAddress(rawIp) {
+    const trimmed = String(rawIp || '')
+        .trim()
+        .replace(/^\[|\]$/g, '');
+    if (!trimmed) return '';
+    const noZone = trimmed.includes('%')
+        ? trimmed.slice(0, trimmed.indexOf('%'))
+        : trimmed;
+    const v4 = parseIpv4ToBigInt(noZone);
+    if (v4 !== null) {
+        return { version: 4, value: v4, text: noZone };
+    }
+    const v6 = parseIpv6ToBigInt(noZone);
+    if (v6 !== null) {
+        // Normalize IPv4-mapped IPv6 (::ffff:a.b.c.d) to IPv4 for matching
+        if (v6 >> 32n === 0xffffn) {
+            const v4Mapped = v6 & 0xffffffffn;
+            const text = [
+                Number((v4Mapped >> 24n) & 0xffn),
+                Number((v4Mapped >> 16n) & 0xffn),
+                Number((v4Mapped >> 8n) & 0xffn),
+                Number(v4Mapped & 0xffn),
+            ].join('.');
+            return { version: 4, value: v4Mapped, text };
+        }
+        return { version: 6, value: v6, text: noZone.toLowerCase() };
+    }
+    return null;
+}
+
+function parseIpOrCidrRule(rawRule) {
+    const text = String(rawRule || '').trim();
+    if (!text) return null;
+    const slashIdx = text.indexOf('/');
+    if (slashIdx === -1) {
+        const parsed = normalizeIpAddress(text);
+        if (!parsed) return null;
+        return {
+            version: parsed.version,
+            network: parsed.value,
+            prefix: parsed.version === 4 ? 32 : 128,
+            text,
+        };
+    }
+    if (text.indexOf('/', slashIdx + 1) !== -1) return null;
+    const ipPart = text.slice(0, slashIdx).trim();
+    const prefixPart = text.slice(slashIdx + 1).trim();
+    if (!/^\d+$/.test(prefixPart)) return null;
+    const parsedIp = normalizeIpAddress(ipPart);
+    if (!parsedIp) return null;
+    const maxPrefix = parsedIp.version === 4 ? 32 : 128;
+    const prefix = Number(prefixPart);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > maxPrefix) {
+        return null;
+    }
+    const totalBits = BigInt(maxPrefix);
+    const shift = totalBits - BigInt(prefix);
+    const mask =
+        prefix === 0
+            ? 0n
+            : ((1n << totalBits) - 1n) ^ ((1n << shift) - 1n);
+    return {
+        version: parsedIp.version,
+        network: parsedIp.value & mask,
+        mask,
+        prefix,
+        text: `${ipPart}/${prefix}`,
+    };
+}
+
+export function isValidIpOrCidr(rawRule) {
+    return parseIpOrCidrRule(rawRule) !== null;
+}
+
+export function isIpAllowedByList(clientIp, allowedIps) {
+    if (!Array.isArray(allowedIps) || allowedIps.length === 0) {
+        return true;
+    }
+    const parsedClient = normalizeIpAddress(clientIp);
+    if (!parsedClient) {
+        return false;
+    }
+    for (const rawRule of allowedIps) {
+        const rule = parseIpOrCidrRule(rawRule);
+        if (!rule) continue;
+        if (rule.version !== parsedClient.version) continue;
+        if (rule.mask !== undefined) {
+            if ((parsedClient.value & rule.mask) === rule.network) {
+                return true;
+            }
+        } else if (parsedClient.value === rule.network) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function normalizeApiKeyRateLimit(
+    rawLimit,
+    {
+        strict = false,
+        defaultLimit = DEFAULT_API_KEY_WRITE_RATE_LIMIT_PER_HOUR,
+        maxLimit = MAX_API_KEY_WRITE_RATE_LIMIT_PER_HOUR,
+        label = '限流阈值',
+    } = {},
+) {
+    if (rawLimit === undefined || rawLimit === null || rawLimit === '') {
+        return defaultLimit;
+    }
+    const num = Number(rawLimit);
+    if (!Number.isInteger(num) || num < 1 || num > maxLimit) {
+        if (strict) {
+            throw makeHttpError(
+                400,
+                'INVALID_RATE_LIMIT',
+                `${label}必须是 1-${maxLimit} 之间的整数（次/小时）`,
+            );
+        }
+        return defaultLimit;
+    }
+    return num;
+}
+
+function normalizeSubAllowedFields(rawFields, { strict = false } = {}) {
+    if (rawFields === undefined || rawFields === null) {
+        return [];
+    }
+    if (!Array.isArray(rawFields)) {
+        if (strict) {
+            throw makeHttpError(
+                400,
+                'INVALID_PERMISSIONS',
+                '额外可写字段权限格式无效，需为字符串数组',
+            );
+        }
+        return [];
+    }
+    const aliasMap = {
+        displayName: 'displayName',
+        nodePrefix: 'nodePrefix',
+        prefix: 'nodePrefix',
+        excludeFilter: 'excludeFilter',
+        exclude: 'excludeFilter',
+    };
+    const seen = new Set();
+    const result = [];
+    for (const item of rawFields) {
+        const rawKey = String(item ?? '').trim();
+        if (!rawKey) continue;
+        const canonical = aliasMap[rawKey];
+        if (!canonical || !VALID_API_KEY_SUB_EXTRA_FIELDS.includes(canonical)) {
+            if (strict) {
+                throw makeHttpError(
+                    400,
+                    'INVALID_PERMISSIONS',
+                    `不支持的额外可写字段: ${rawKey}（可选：displayName, nodePrefix, excludeFilter）`,
+                );
+            }
+            continue;
+        }
+        if (!seen.has(canonical)) {
+            seen.add(canonical);
+            result.push(canonical);
+        }
+    }
+    return result;
+}
+
+function normalizeApiKeyAllowedIps(rawAllowedIps, { strict = false } = {}) {
+    if (rawAllowedIps === undefined || rawAllowedIps === null || rawAllowedIps === '') {
+        return [];
+    }
+    let list;
+    if (Array.isArray(rawAllowedIps)) {
+        list = rawAllowedIps;
+    } else if (typeof rawAllowedIps === 'string') {
+        list = rawAllowedIps.split(/[\r\n,;]+/);
+    } else {
+        if (strict) {
+            throw makeHttpError(
+                400,
+                'INVALID_IP_ALLOWLIST',
+                'IP 白名单格式无效，请传入 IP 或 CIDR 数组',
+            );
+        }
+        return [];
+    }
+
+    const seen = new Set();
+    const result = [];
+    for (const item of list) {
+        const text = String(item ?? '').trim();
+        if (!text) continue;
+        if (!isValidIpOrCidr(text)) {
+            if (strict) {
+                throw makeHttpError(
+                    400,
+                    'INVALID_IP_ALLOWLIST',
+                    `IP 白名单项无效: ${text}（支持 IPv4 / IPv6 / CIDR）`,
+                );
+            }
+            continue;
+        }
+        if (!seen.has(text)) {
+            seen.add(text);
+            result.push(text);
+        }
+    }
+    if (strict && result.length > MAX_API_KEY_ALLOWED_IPS) {
+        throw makeHttpError(
+            400,
+            'INVALID_IP_ALLOWLIST',
+            `IP 白名单最多支持 ${MAX_API_KEY_ALLOWED_IPS} 条规则`,
+        );
+    }
+    return result;
+}
+
+export function extractApiKeyFromRequest(req) {
+    const headers = req?.headers || {};
+    const rawAuth = headers.authorization ?? headers.Authorization;
+    if (typeof rawAuth === 'string') {
+        const trimmedAuth = rawAuth.trim();
+        if (/^bearer(?:\s+|$)/i.test(trimmedAuth)) {
+            const token = trimmedAuth.replace(/^bearer\s*/i, '').trim();
+            return { presented: true, token };
+        }
+    }
+    const rawXKey = headers['x-api-key'] ?? headers['X-API-Key'];
+    if (typeof rawXKey === 'string') {
+        return { presented: true, token: rawXKey.trim() };
+    }
+    if (Array.isArray(rawXKey) && rawXKey.length > 0) {
+        return { presented: true, token: String(rawXKey[0] || '').trim() };
+    }
+    return { presented: false, token: '' };
+}
+
+function normalizeScopeActions(rawActions, { strict = false, label = '' } = {}) {
+    if (!Array.isArray(rawActions)) {
+        if (strict && rawActions !== undefined && rawActions !== null) {
+            throw makeHttpError(
+                400,
+                'INVALID_PERMISSIONS',
+                `${label}权限操作列表格式无效`,
+            );
+        }
+        return [];
+    }
+    const seen = new Set();
+    const result = [];
+    for (const item of rawActions) {
+        const action = String(item ?? '').trim().toLowerCase();
+        if (!action) continue;
+        if (!VALID_API_KEY_ACTIONS.includes(action)) {
+            if (strict) {
+                throw makeHttpError(
+                    400,
+                    'INVALID_PERMISSIONS',
+                    `不支持的${label}操作权限: ${action}`,
+                );
+            }
+            continue;
+        }
+        if (!seen.has(action)) {
+            seen.add(action);
+            result.push(action);
+        }
+    }
+    return result;
+}
+
+function normalizeScopeMode(rawMode, { strict = false, label = '' } = {}) {
+    if (rawMode === undefined || rawMode === null || rawMode === '') {
+        return 'none';
+    }
+    const mode = String(rawMode).trim().toLowerCase();
+    if (VALID_API_KEY_SCOPE_MODES.includes(mode)) {
+        return mode;
+    }
+    if (strict) {
+        throw makeHttpError(
+            400,
+            'INVALID_PERMISSIONS',
+            `不支持的${label}授权范围模式`,
+        );
+    }
+    return 'none';
+}
+
+export function normalizeApiKeyPermissions(
+    rawPermissions,
+    { strict = false, allowedSubNames = null, allowedLinkIds = null } = {},
+) {
+    const src =
+        rawPermissions && typeof rawPermissions === 'object'
+            ? rawPermissions
+            : {};
+
+    const rawSubs = src.subs && typeof src.subs === 'object' ? src.subs : {};
+    const subsMode = normalizeScopeMode(rawSubs.mode, {
+        strict,
+        label: '订阅储备池',
+    });
+    let subsActions = normalizeScopeActions(rawSubs.actions, {
+        strict,
+        label: '订阅储备池',
+    });
+    let subsNames = normalizeNodeKeyList(rawSubs.names);
+    let subsAllowedFields = normalizeSubAllowedFields(rawSubs.allowedFields, {
+        strict,
+    });
+
+    if (subsMode === 'none') {
+        subsNames = [];
+        subsActions = [];
+        subsAllowedFields = [];
+    } else if (subsMode === 'selected') {
+        if (subsActions.includes('create')) {
+            if (strict) {
+                throw makeHttpError(
+                    400,
+                    'INVALID_PERMISSIONS',
+                    '指定订阅范围时不支持授予“新建 (create)”权限',
+                );
+            }
+            subsActions = subsActions.filter((a) => a !== 'create');
+        }
+        if (strict && subsNames.length === 0) {
+            throw makeHttpError(
+                400,
+                'INVALID_PERMISSIONS',
+                '请至少选择一个授权订阅',
+            );
+        }
+        if (strict && subsActions.length === 0) {
+            throw makeHttpError(
+                400,
+                'INVALID_PERMISSIONS',
+                '请至少选择一项订阅操作权限',
+            );
+        }
+        if (!subsActions.includes('write')) {
+            subsAllowedFields = [];
+        }
+        if (strict && allowedSubNames instanceof Set) {
+            for (const name of subsNames) {
+                if (!allowedSubNames.has(name)) {
+                    throw makeHttpError(
+                        400,
+                        'INVALID_PERMISSIONS',
+                        `授权订阅不存在: ${name}`,
+                    );
+                }
+            }
+        }
+    } else if (subsMode === 'all') {
+        subsNames = [];
+        subsAllowedFields = [];
+        if (strict && subsActions.length === 0) {
+            throw makeHttpError(
+                400,
+                'INVALID_PERMISSIONS',
+                '请至少选择一项订阅操作权限',
+            );
+        }
+    }
+
+    const rawLinks =
+        src.links && typeof src.links === 'object' ? src.links : {};
+    const linksMode = normalizeScopeMode(rawLinks.mode, {
+        strict,
+        label: '统一出口',
+    });
+    let linksActions = normalizeScopeActions(rawLinks.actions, {
+        strict,
+        label: '统一出口',
+    });
+    let linksIds = normalizeNodeKeyList(rawLinks.ids);
+
+    if (linksMode === 'none') {
+        linksIds = [];
+        linksActions = [];
+    } else if (linksMode === 'selected') {
+        if (linksActions.includes('create')) {
+            if (strict) {
+                throw makeHttpError(
+                    400,
+                    'INVALID_PERMISSIONS',
+                    '指定统一出口范围时不支持授予“新建 (create)”权限',
+                );
+            }
+            linksActions = linksActions.filter((a) => a !== 'create');
+        }
+        if (strict && linksIds.length === 0) {
+            throw makeHttpError(
+                400,
+                'INVALID_PERMISSIONS',
+                '请至少选择一个授权统一出口',
+            );
+        }
+        if (strict && linksActions.length === 0) {
+            throw makeHttpError(
+                400,
+                'INVALID_PERMISSIONS',
+                '请至少选择一项统一出口操作权限',
+            );
+        }
+        if (strict && allowedLinkIds instanceof Set) {
+            for (const id of linksIds) {
+                if (!allowedLinkIds.has(id)) {
+                    throw makeHttpError(
+                        400,
+                        'INVALID_PERMISSIONS',
+                        `授权统一出口不存在: ${id}`,
+                    );
+                }
+            }
+        }
+    } else if (linksMode === 'all') {
+        linksIds = [];
+        if (strict && linksActions.length === 0) {
+            throw makeHttpError(
+                400,
+                'INVALID_PERMISSIONS',
+                '请至少选择一项统一出口操作权限',
+            );
+        }
+    }
+
+    const hasAnyPermission =
+        (subsMode !== 'none' && subsActions.length > 0) ||
+        (linksMode !== 'none' && linksActions.length > 0);
+    if (strict && !hasAnyPermission) {
+        throw makeHttpError(
+            400,
+            'INVALID_PERMISSIONS',
+            '请至少为订阅储备池或统一出口授予一项权限',
+        );
+    }
+
+    return {
+        subs: {
+            mode: subsMode,
+            names: subsNames,
+            actions: subsActions,
+            allowedFields: subsAllowedFields,
+        },
+        links: {
+            mode: linksMode,
+            ids: linksIds,
+            actions: linksActions,
+        },
+    };
+}
+
+export function listApiKeys(userId) {
+    const auth = loadAuthData();
+    return auth.apiKeys
+        .filter((item) => item.userId === userId)
+        .map((item) => sanitizeApiKey(item));
+}
+
+export function getApiKeyById(userId, keyId) {
+    const auth = loadAuthData();
+    const record = auth.apiKeys.find(
+        (item) => item.id === keyId && item.userId === userId,
+    );
+    return record ? sanitizeApiKey(record) : null;
+}
+
+export function createApiKey(
+    userId,
+    {
+        name,
+        permissions,
+        expiresAt = null,
+        writeRateLimitPerHour,
+        readRateLimitPerHour,
+        rateLimitPerHour,
+        allowedIps,
+    } = {},
+    { allowedSubNames = null, allowedLinkIds = null } = {},
+) {
+    const auth = loadAuthData();
+    const owner = auth.users.find((u) => u.id === userId && !u.disabled);
+    if (!owner) {
+        throw makeHttpError(404, 'USER_NOT_FOUND', '用户不存在');
+    }
+
+    const existingCount = auth.apiKeys.filter(
+        (item) => item.userId === userId,
+    ).length;
+    if (existingCount >= MAX_API_KEYS_PER_USER) {
+        throw makeHttpError(
+            400,
+            'API_KEY_LIMIT_EXCEEDED',
+            `每个用户最多创建 ${MAX_API_KEYS_PER_USER} 个 API 密钥`,
+        );
+    }
+
+    const cleanName = String(name || '').trim();
+    if (!cleanName) {
+        throw makeHttpError(400, 'INVALID_NAME', 'API 密钥名称不能为空');
+    }
+    if (cleanName.length > 64) {
+        throw makeHttpError(400, 'INVALID_NAME', 'API 密钥名称不能超过 64 位');
+    }
+
+    const normalizedPermissions = normalizeApiKeyPermissions(permissions, {
+        strict: true,
+        allowedSubNames,
+        allowedLinkIds,
+    });
+    const normalizedExpiresAt = normalizeExpiresAt(expiresAt);
+    const normalizedWriteLimit = normalizeApiKeyRateLimit(
+        writeRateLimitPerHour !== undefined
+            ? writeRateLimitPerHour
+            : rateLimitPerHour,
+        {
+            strict: true,
+            defaultLimit: DEFAULT_API_KEY_WRITE_RATE_LIMIT_PER_HOUR,
+            maxLimit: MAX_API_KEY_WRITE_RATE_LIMIT_PER_HOUR,
+            label: '写接口限流阈值',
+        },
+    );
+    const normalizedReadLimit = normalizeApiKeyRateLimit(readRateLimitPerHour, {
+        strict: true,
+        defaultLimit: DEFAULT_API_KEY_READ_RATE_LIMIT_PER_HOUR,
+        maxLimit: MAX_API_KEY_READ_RATE_LIMIT_PER_HOUR,
+        label: '读接口限流阈值',
+    });
+    const normalizedAllowedIps = normalizeApiKeyAllowedIps(allowedIps, {
+        strict: true,
+    });
+    const { secret, keyHash, keyPrefix, keyLast4 } = generateApiKeySecret();
+    const now = Date.now();
+
+    const record = {
+        id: createRandomId('key'),
+        userId,
+        name: cleanName,
+        keyHash,
+        keyPrefix,
+        keyLast4,
+        permissions: normalizedPermissions,
+        writeRateLimitPerHour: normalizedWriteLimit,
+        readRateLimitPerHour: normalizedReadLimit,
+        rateLimitPerHour: normalizedWriteLimit,
+        allowedIps: normalizedAllowedIps,
+        enabled: true,
+        expiresAt: normalizedExpiresAt,
+        useCount: 0,
+        lastUsedAt: null,
+        createdAt: now,
+        updatedAt: now,
+    };
+
+    auth.apiKeys.unshift(record);
+    persistAuthData(auth);
+    return { ...sanitizeApiKey(record), secret };
+}
+
+export function updateApiKey(
+    userId,
+    keyId,
+    patch = {},
+    { allowedSubNames = null, allowedLinkIds = null } = {},
+) {
+    const auth = loadAuthData();
+    const record = auth.apiKeys.find(
+        (item) => item.id === keyId && item.userId === userId,
+    );
+    if (!record) {
+        throw makeHttpError(404, 'API_KEY_NOT_FOUND', 'API 密钥不存在');
+    }
+
+    if (patch.name !== undefined) {
+        const cleanName = String(patch.name || '').trim();
+        if (!cleanName) {
+            throw makeHttpError(400, 'INVALID_NAME', 'API 密钥名称不能为空');
+        }
+        if (cleanName.length > 64) {
+            throw makeHttpError(
+                400,
+                'INVALID_NAME',
+                'API 密钥名称不能超过 64 位',
+            );
+        }
+        record.name = cleanName;
+    }
+
+    if (patch.permissions !== undefined) {
+        record.permissions = normalizeApiKeyPermissions(patch.permissions, {
+            strict: true,
+            allowedSubNames,
+            allowedLinkIds,
+        });
+    }
+
+    if (typeof patch.enabled === 'boolean') {
+        record.enabled = patch.enabled;
+    }
+
+    if (patch.expiresAt !== undefined) {
+        record.expiresAt = normalizeExpiresAt(patch.expiresAt);
+    }
+
+    if (
+        patch.writeRateLimitPerHour !== undefined ||
+        patch.rateLimitPerHour !== undefined
+    ) {
+        const nextWriteLimit = normalizeApiKeyRateLimit(
+            patch.writeRateLimitPerHour !== undefined
+                ? patch.writeRateLimitPerHour
+                : patch.rateLimitPerHour,
+            {
+                strict: true,
+                defaultLimit: DEFAULT_API_KEY_WRITE_RATE_LIMIT_PER_HOUR,
+                maxLimit: MAX_API_KEY_WRITE_RATE_LIMIT_PER_HOUR,
+                label: '写接口限流阈值',
+            },
+        );
+        record.writeRateLimitPerHour = nextWriteLimit;
+        record.rateLimitPerHour = nextWriteLimit;
+    }
+
+    if (patch.readRateLimitPerHour !== undefined) {
+        record.readRateLimitPerHour = normalizeApiKeyRateLimit(
+            patch.readRateLimitPerHour,
+            {
+                strict: true,
+                defaultLimit: DEFAULT_API_KEY_READ_RATE_LIMIT_PER_HOUR,
+                maxLimit: MAX_API_KEY_READ_RATE_LIMIT_PER_HOUR,
+                label: '读接口限流阈值',
+            },
+        );
+    }
+
+    if (patch.allowedIps !== undefined) {
+        record.allowedIps = normalizeApiKeyAllowedIps(patch.allowedIps, {
+            strict: true,
+        });
+    }
+
+    let rotatedSecret = null;
+    if (patch.rotateKey) {
+        const nextSecret = generateApiKeySecret();
+        rotatedSecret = nextSecret.secret;
+        record.keyHash = nextSecret.keyHash;
+        record.keyPrefix = nextSecret.keyPrefix;
+        record.keyLast4 = nextSecret.keyLast4;
+    }
+
+    record.updatedAt = Date.now();
+    persistAuthData(auth);
+    const sanitized = sanitizeApiKey(record);
+    return rotatedSecret ? { ...sanitized, secret: rotatedSecret } : sanitized;
+}
+
+export function deleteApiKey(userId, keyId) {
+    const auth = loadAuthData();
+    const index = auth.apiKeys.findIndex(
+        (item) => item.id === keyId && item.userId === userId,
+    );
+    if (index === -1) {
+        throw makeHttpError(404, 'API_KEY_NOT_FOUND', 'API 密钥不存在');
+    }
+    const [removed] = auth.apiKeys.splice(index, 1);
+    persistAuthData(auth);
+    return sanitizeApiKey(removed);
+}
+
+export function verifyApiKeyTokenDetailed(rawToken, { recordUsage = false } = {}) {
+    if (typeof rawToken !== 'string') {
+        return { ok: false, reason: 'not_found', user: null, apiKey: null };
+    }
+    const trimmed = rawToken.trim();
+    if (!trimmed || !trimmed.startsWith(API_KEY_PREFIX)) {
+        return { ok: false, reason: 'not_found', user: null, apiKey: null };
+    }
+
+    const candidateHash = hashApiKeySecret(trimmed);
+    const auth = loadAuthData();
+    let matched = null;
+    for (const item of auth.apiKeys) {
+        if (safeTokenEqual(item.keyHash, candidateHash)) {
+            matched = item;
+            break;
+        }
+    }
+    if (!matched) {
+        return { ok: false, reason: 'not_found', user: null, apiKey: null };
+    }
+
+    const owner = auth.users.find((user) => user.id === matched.userId) || null;
+    if (matched.enabled === false) {
+        return {
+            ok: false,
+            reason: 'disabled',
+            user: owner ? sanitizeUser(owner) : null,
+            apiKey: sanitizeApiKey(matched),
+        };
+    }
+    if (matched.expiresAt != null && Date.now() > matched.expiresAt) {
+        return {
+            ok: false,
+            reason: 'expired',
+            user: owner ? sanitizeUser(owner) : null,
+            apiKey: sanitizeApiKey(matched),
+        };
+    }
+    if (!owner || owner.disabled) {
+        return {
+            ok: false,
+            reason: 'owner_disabled',
+            user: owner ? sanitizeUser(owner) : null,
+            apiKey: sanitizeApiKey(matched),
+        };
+    }
+
+    if (recordUsage) {
+        matched.useCount = Number(matched.useCount || 0) + 1;
+        matched.lastUsedAt = Date.now();
+        persistAuthData(auth);
+    }
+
+    return {
+        ok: true,
+        user: sanitizeUser(owner),
+        apiKey: sanitizeApiKey(matched),
+    };
+}
+
+export function recordApiKeyUsage(keyId) {
+    if (!keyId) return;
+    const auth = loadAuthData();
+    const matched = auth.apiKeys.find((item) => item.id === keyId);
+    if (!matched) return;
+    matched.useCount = Number(matched.useCount || 0) + 1;
+    matched.lastUsedAt = Date.now();
+    persistAuthData(auth);
+}
+
+export function verifyApiKeyToken(rawToken, { recordUsage = true } = {}) {
+    const result = verifyApiKeyTokenDetailed(rawToken, { recordUsage });
+    if (!result.ok) return null;
+    return {
+        user: result.user,
+        apiKey: result.apiKey,
+    };
+}
+
+export function canApiKeyAccessSubsList(apiKey) {
+    const scope = apiKey?.permissions?.subs;
+    if (!scope || scope.mode === 'none') return false;
+    if (!Array.isArray(scope.actions) || !scope.actions.includes('read')) {
+        return false;
+    }
+    if (scope.mode === 'all') return true;
+    return (
+        scope.mode === 'selected' &&
+        Array.isArray(scope.names) &&
+        scope.names.length > 0
+    );
+}
+
+export function canApiKeyAccessSub(apiKey, subName, action) {
+    const scope = apiKey?.permissions?.subs;
+    if (!scope || scope.mode === 'none') return false;
+    if (!Array.isArray(scope.actions) || !scope.actions.includes(action)) {
+        return false;
+    }
+    if (action === 'create') {
+        return scope.mode === 'all';
+    }
+    if (scope.mode === 'all') return true;
+    if (scope.mode === 'selected') {
+        return (
+            typeof subName === 'string' &&
+            Boolean(subName) &&
+            Array.isArray(scope.names) &&
+            scope.names.includes(subName)
+        );
+    }
+    return false;
+}
+
+export function filterSubsForApiKey(apiKey, subsList) {
+    const list = Array.isArray(subsList) ? subsList : [];
+    const scope = apiKey?.permissions?.subs;
+    if (!scope || scope.mode === 'none') return [];
+    if (scope.mode === 'all') return list;
+    const allowed = new Set(Array.isArray(scope.names) ? scope.names : []);
+    return list.filter((sub) => sub?.name && allowed.has(sub.name));
+}
+
+export function canApiKeyAccessLinksList(apiKey) {
+    const scope = apiKey?.permissions?.links;
+    if (!scope || scope.mode === 'none') return false;
+    if (!Array.isArray(scope.actions) || !scope.actions.includes('read')) {
+        return false;
+    }
+    if (scope.mode === 'all') return true;
+    return (
+        scope.mode === 'selected' &&
+        Array.isArray(scope.ids) &&
+        scope.ids.length > 0
+    );
+}
+
+export function canApiKeyAccessLink(apiKey, linkId, action) {
+    const scope = apiKey?.permissions?.links;
+    if (!scope || scope.mode === 'none') return false;
+    if (!Array.isArray(scope.actions) || !scope.actions.includes(action)) {
+        return false;
+    }
+    if (action === 'create') {
+        return scope.mode === 'all';
+    }
+    if (scope.mode === 'all') return true;
+    if (scope.mode === 'selected') {
+        return (
+            typeof linkId === 'string' &&
+            Boolean(linkId) &&
+            Array.isArray(scope.ids) &&
+            scope.ids.includes(linkId)
+        );
+    }
+    return false;
+}
+
+export function filterLinksForApiKey(apiKey, linksList) {
+    const list = Array.isArray(linksList) ? linksList : [];
+    const scope = apiKey?.permissions?.links;
+    if (!scope || scope.mode === 'none') return [];
+    if (scope.mode === 'all') return list;
+    const allowed = new Set(Array.isArray(scope.ids) ? scope.ids : []);
+    return list.filter((link) => link?.id && allowed.has(link.id));
+}
+
+export function renameSubInApiKeys(userId, oldSubName, newSubName) {
+    if (
+        !userId ||
+        typeof oldSubName !== 'string' ||
+        typeof newSubName !== 'string' ||
+        !oldSubName ||
+        !newSubName ||
+        oldSubName === newSubName
+    ) {
+        return;
+    }
+    const auth = loadAuthData();
+    let changed = false;
+    for (const apiKey of auth.apiKeys) {
+        if (apiKey.userId !== userId) continue;
+        const subScope = apiKey.permissions?.subs;
+        if (!subScope || !Array.isArray(subScope.names)) continue;
+        let listChanged = false;
+        const nextNames = subScope.names.map((name) => {
+            if (name === oldSubName) {
+                listChanged = true;
+                return newSubName;
+            }
+            return name;
+        });
+        if (listChanged) {
+            subScope.names = normalizeNodeKeyList(nextNames);
+            apiKey.updatedAt = Date.now();
+            changed = true;
+        }
+    }
+    if (changed) {
+        persistAuthData(auth);
+    }
+}
+
+export function removeSubFromApiKeys(userId, subName) {
+    if (!userId || typeof subName !== 'string' || !subName) {
+        return;
+    }
+    const auth = loadAuthData();
+    let changed = false;
+    for (const apiKey of auth.apiKeys) {
+        if (apiKey.userId !== userId) continue;
+        const subScope = apiKey.permissions?.subs;
+        if (!subScope || !Array.isArray(subScope.names)) continue;
+        const nextNames = subScope.names.filter((name) => name !== subName);
+        if (nextNames.length !== subScope.names.length) {
+            subScope.names = nextNames;
+            apiKey.updatedAt = Date.now();
+            changed = true;
+        }
+    }
+    if (changed) {
+        persistAuthData(auth);
+    }
 }

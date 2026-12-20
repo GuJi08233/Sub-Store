@@ -35,6 +35,9 @@ import registerAuthRoutes from './auth';
 import { consumeShareToken } from './token';
 import { AGE_PUBLIC_KEY } from '@/utils/age';
 import {
+    canApiKeyAccessSub,
+    canApiKeyAccessSubsList,
+    extractApiKeyFromRequest,
     findShareTokenOwner,
     findUserBySubKey,
     hasForbiddenPublicQueryOverride,
@@ -43,6 +46,7 @@ import {
     listUsers,
     verifySessionCookie,
 } from '@/utils/auth';
+import { enforceApiKeyGuard } from '@/utils/api-key-guard';
 import { injectFrontendAuthBootstrap } from '@/utils/auth-ui';
 import { runWithUserContext } from '@/utils/user-store';
 import { startTelegramAlertScheduler } from '@/utils/telegram-notify';
@@ -191,6 +195,29 @@ export default function serve() {
                     }
 
                     if (strippedPath.startsWith('/api/')) {
+                        const apiKeyHeader = extractApiKeyFromRequest(req);
+                        if (apiKeyHeader.presented) {
+                            const guard = enforceApiKeyGuard(req, res, {
+                                checkRateLimit: false,
+                                recordUsage: false,
+                                targetType: 'other',
+                                targetId: strippedPath,
+                            });
+                            if (!guard.ok) return;
+                            if (req._subStoreApiAudit) {
+                                req._subStoreApiAudit.errorCode =
+                                    'API_KEY_FORBIDDEN';
+                            }
+                            res.status(403).json({
+                                status: 'failed',
+                                error: {
+                                    code: 'API_KEY_FORBIDDEN',
+                                    message:
+                                        'API 密钥请直接调用 /api/... 或 /auth/api/... 接口，无需 /u/ 前缀',
+                                },
+                            });
+                            return;
+                        }
                         const sessionUser = verifySessionCookie(
                             req.headers?.cookie,
                         );
@@ -256,6 +283,213 @@ export default function serve() {
                 }
 
                 if (matchesBackendPath(req.path, '/', false)) {
+                    const apiKeyHeader = extractApiKeyFromRequest(req);
+                    if (apiKeyHeader.presented) {
+                        const reqPath =
+                            req.path.length > 1 && req.path.endsWith('/')
+                                ? req.path.slice(0, -1)
+                                : req.path;
+                        const method = String(req.method || 'GET').toUpperCase();
+
+                        const decodeSegment = (rawSeg) => {
+                            try {
+                                return decodeURIComponent(rawSeg);
+                            } catch {
+                                return null;
+                            }
+                        };
+
+                        // Resolve audit target metadata before running guard
+                        let targetType = 'other';
+                        let targetId = reqPath;
+                        const nodesDeleteMatch = reqPath.match(
+                            /^\/api\/sub\/([^/]+)\/nodes\/delete$/,
+                        );
+                        const nodesMatch = reqPath.match(
+                            /^\/api\/sub\/([^/]+)\/nodes$/,
+                        );
+                        const flowMatch = reqPath.match(
+                            /^\/api\/sub\/flow\/([^/]+)$/,
+                        );
+                        const subMatch = reqPath.match(
+                            /^\/api\/sub\/([^/]+)$/,
+                        );
+                        const dlMatch = reqPath.match(
+                            /^\/download\/([^/]+)(?:\/([^/]+))?$/,
+                        );
+                        if (reqPath === '/api/subs') {
+                            targetType = 'sub';
+                            targetId = '*';
+                        } else if (nodesDeleteMatch) {
+                            targetType = 'sub';
+                            targetId =
+                                decodeSegment(nodesDeleteMatch[1]) ||
+                                nodesDeleteMatch[1];
+                        } else if (nodesMatch) {
+                            targetType = 'sub';
+                            targetId = decodeSegment(nodesMatch[1]) || nodesMatch[1];
+                        } else if (flowMatch) {
+                            targetType = 'sub';
+                            targetId = decodeSegment(flowMatch[1]) || flowMatch[1];
+                        } else if (subMatch) {
+                            targetType = 'sub';
+                            targetId = decodeSegment(subMatch[1]) || subMatch[1];
+                        } else if (dlMatch) {
+                            targetType = 'sub';
+                            targetId = decodeSegment(dlMatch[1]) || dlMatch[1];
+                        }
+
+                        const guard = enforceApiKeyGuard(req, res, {
+                            checkRateLimit: true,
+                            recordUsage: true,
+                            targetType,
+                            targetId,
+                        });
+                        if (!guard.ok) return;
+
+                        const { apiKey, user } = guard;
+                        const deny = (
+                            message = '当前 API 密钥无权访问该接口',
+                            status = 403,
+                            code = 'API_KEY_FORBIDDEN',
+                        ) => {
+                            if (req._subStoreApiAudit) {
+                                req._subStoreApiAudit.errorCode = code;
+                            }
+                            res.status(status).json({
+                                status: 'failed',
+                                error: { code, message },
+                            });
+                        };
+
+                        let allowed = false;
+                        if (reqPath === '/api/subs') {
+                            if (method === 'GET') {
+                                allowed = canApiKeyAccessSubsList(apiKey);
+                            } else if (method === 'POST') {
+                                allowed = canApiKeyAccessSub(
+                                    apiKey,
+                                    null,
+                                    'create',
+                                );
+                            } else if (method === 'PUT') {
+                                const subScope = apiKey.permissions?.subs;
+                                const actions = Array.isArray(subScope?.actions)
+                                    ? subScope.actions
+                                    : [];
+                                allowed =
+                                    subScope?.mode === 'all' &&
+                                    actions.includes('write') &&
+                                    actions.includes('create') &&
+                                    actions.includes('delete');
+                            }
+                        } else if (nodesDeleteMatch && method === 'POST') {
+                            const subName = decodeSegment(nodesDeleteMatch[1]);
+                            if (subName === null) {
+                                deny('无效的订阅名称', 400, 'INVALID_SUB_NAME');
+                                return;
+                            }
+                            allowed = canApiKeyAccessSub(
+                                apiKey,
+                                subName,
+                                'write',
+                            );
+                        } else if (
+                            nodesMatch &&
+                            (method === 'POST' || method === 'DELETE')
+                        ) {
+                            const subName = decodeSegment(nodesMatch[1]);
+                            if (subName === null) {
+                                deny('无效的订阅名称', 400, 'INVALID_SUB_NAME');
+                                return;
+                            }
+                            allowed = canApiKeyAccessSub(
+                                apiKey,
+                                subName,
+                                'write',
+                            );
+                        } else if (flowMatch && method === 'GET') {
+                            const subName = decodeSegment(flowMatch[1]);
+                            if (subName === null) {
+                                deny('无效的订阅名称', 400, 'INVALID_SUB_NAME');
+                                return;
+                            }
+                            if (
+                                req.query?.url !== undefined &&
+                                req.query.url !== ''
+                            ) {
+                                deny('API 密钥不允许覆盖流量查询 URL');
+                                return;
+                            }
+                            allowed = canApiKeyAccessSub(
+                                apiKey,
+                                subName,
+                                'read',
+                            );
+                        } else if (subMatch) {
+                            const subName = decodeSegment(subMatch[1]);
+                            if (subName === null) {
+                                deny('无效的订阅名称', 400, 'INVALID_SUB_NAME');
+                                return;
+                            }
+                            if (method === 'GET') {
+                                allowed = canApiKeyAccessSub(
+                                    apiKey,
+                                    subName,
+                                    'read',
+                                );
+                            } else if (method === 'PATCH') {
+                                allowed = canApiKeyAccessSub(
+                                    apiKey,
+                                    subName,
+                                    'write',
+                                );
+                            } else if (method === 'DELETE') {
+                                allowed = canApiKeyAccessSub(
+                                    apiKey,
+                                    subName,
+                                    'delete',
+                                );
+                            }
+                        } else if (dlMatch && method === 'GET') {
+                            const subName = decodeSegment(dlMatch[1]);
+                            if (subName === null) {
+                                deny('无效的订阅名称', 400, 'INVALID_SUB_NAME');
+                                return;
+                            }
+                            if (subName === 'collection') {
+                                deny('当前 API 密钥无权访问组合订阅');
+                                return;
+                            }
+                            if (hasForbiddenPublicQueryOverride(req.query)) {
+                                deny(
+                                    'API 密钥下载订阅不允许覆盖来源、代理或脚本参数',
+                                    400,
+                                    'UNSUPPORTED_PUBLIC_QUERY_OVERRIDE',
+                                );
+                                return;
+                            }
+                            allowed = canApiKeyAccessSub(
+                                apiKey,
+                                subName,
+                                'read',
+                            );
+                        }
+
+                        if (!allowed) {
+                            deny();
+                            return;
+                        }
+
+                        req._subStoreApiKey = apiKey;
+                        req._subStoreUser = user;
+                        if (reqPath.startsWith('/api/')) {
+                            req.query.share = 'true';
+                        }
+                        runWithUserContext(user.id, () => next());
+                        return;
+                    }
+
                     const sessionUser = verifySessionCookie(
                         req.headers?.cookie,
                     );

@@ -29,13 +29,42 @@ import { formatDateTime } from '@/utils';
 import { maskAgeSecretInUrl, normalizeAgePublicKeyConfig } from '@/utils/age';
 import { normalizeEditorLanguageConfig } from '@/utils/editor-language';
 import { getCurrentUserContext } from '@/utils/user-store';
-import { isAuthEnabled, renameSubInCustomLinks } from '@/utils/auth';
+import {
+    filterSubsForApiKey,
+    isAuthEnabled,
+    removeSubFromApiKeys,
+    renameSubInApiKeys,
+    renameSubInCustomLinks,
+} from '@/utils/auth';
 import { validateSafeRegexPattern } from '@/utils/safe-regex';
+import {
+    applyIncrementalNodeDelete,
+    applyIncrementalNodeUpsert,
+    buildApiKeySubSummary,
+    computeContentHash,
+    computeContentLength,
+    computeSubStateHash,
+    countSubscriptionNodes,
+    deleteSubSnapshots,
+    extractRemoteUrlMeta,
+    formatEtag,
+    matchesIfMatchHeader,
+    parseIncrementalNodesBatch,
+    renameSubSnapshots,
+    saveSubSnapshot,
+    validateClashYamlContent,
+    validateRemoteSubUrl,
+} from '@/utils/sub-content';
 
 if (!$.read(SUBS_KEY)) $.write({}, SUBS_KEY);
 
 export default function register($app) {
     $app.get('/api/sub/flow/:name', getFlowInfo);
+
+    $app.post('/api/sub/:name/nodes/delete', deleteSubscriptionNodes);
+    $app.route('/api/sub/:name/nodes')
+        .post(upsertSubscriptionNodes)
+        .delete(deleteSubscriptionNodes);
 
     $app.route('/api/sub/:name')
         .get(getSubscription)
@@ -271,8 +300,21 @@ function getSubscription(req, res) {
     let { raw } = req.query;
     const allSubs = $.read(SUBS_KEY);
     const sub = findByName(allSubs, name);
-    delete sub.subscriptions;
     if (sub) {
+        delete sub.subscriptions;
+        const stateHash = computeSubStateHash(sub);
+        res.set('ETag', formatEtag(stateHash));
+        if (req._subStoreApiKey) {
+            const summary = buildApiKeySubSummary(sub);
+            if (req._subStoreApiAudit) {
+                req._subStoreApiAudit.contentBeforeHash = stateHash;
+                if (typeof summary.nodeCount === 'number') {
+                    req._subStoreApiAudit.nodeCountBefore = summary.nodeCount;
+                }
+            }
+            success(res, summary);
+            return;
+        }
         if (raw) {
             res.set('content-type', 'application/json')
                 .set('access-control-expose-headers', 'content-disposition')
@@ -289,13 +331,16 @@ function getSubscription(req, res) {
             success(res, sub);
         }
     } else {
+        if (req._subStoreApiAudit) {
+            req._subStoreApiAudit.errorCode = 'SUBSCRIPTION_NOT_FOUND';
+        }
         failed(
             res,
             new ResourceNotFoundError(
                 `SUBSCRIPTION_NOT_FOUND`,
                 `Subscription ${name} does not exist`,
-                404,
             ),
+            404,
         );
     }
 }
@@ -311,77 +356,34 @@ function normalizeSubExcludeFilter(sub) {
     sub.excludeFilter = check.pattern;
 }
 
+function sendContentError(req, res, err) {
+    const status = err?.statusCode || 400;
+    const code = err?.code || 'INVALID_CONTENT';
+    const message = err?.message || '操作失败';
+    const details = Array.isArray(err?.duplicates)
+        ? { duplicates: err.duplicates }
+        : undefined;
+    if (req && req._subStoreApiAudit) {
+        req._subStoreApiAudit.errorCode = code;
+    }
+    if (status === 404) {
+        failed(res, new ResourceNotFoundError(code, message, details), 404);
+        return;
+    }
+    failed(res, new RequestInvalidError(code, message, details), status);
+}
+
 function updateSubscription(req, res) {
     let { name } = req.params;
     let sub = req.body;
-    delete sub.subscriptions;
+    const apiKey = req._subStoreApiKey || null;
+
     const allSubs = $.read(SUBS_KEY);
     const oldSub = findByName(allSubs, name);
-    if (oldSub) {
-        if (!sub.name) sub.name = oldSub.name;
-        const newSub = {
-            ...oldSub,
-            ...sub,
-        };
-        try {
-            normalizeAgePublicKeyConfig(newSub);
-            normalizeEditorLanguageConfig(newSub);
-            normalizeSubExcludeFilter(newSub);
-        } catch (err) {
-            failed(
-                res,
-                err,
-                err?.code === 'INVALID_EXCLUDE_FILTER' ? 400 : undefined,
-            );
-            return;
+    if (!oldSub) {
+        if (req._subStoreApiAudit) {
+            req._subStoreApiAudit.errorCode = 'RESOURCE_NOT_FOUND';
         }
-        $.info(`正在更新订阅： ${name}`);
-        // allow users to update the subscription name
-        if (name !== sub.name) {
-            // update all collections refer to this name
-            const allCols = $.read(COLLECTIONS_KEY) || [];
-            for (const collection of allCols) {
-                const idx = collection.subscriptions.indexOf(name);
-                if (idx !== -1) {
-                    collection.subscriptions[idx] = sub.name;
-                }
-            }
-
-            // update all artifacts referring this subscription
-            const allArtifacts = $.read(ARTIFACTS_KEY) || [];
-            for (const artifact of allArtifacts) {
-                if (
-                    artifact.type === 'subscription' &&
-                    artifact.source == name
-                ) {
-                    artifact.source = sub.name;
-                }
-            }
-            // update all files referring this subscription
-            const allFiles = $.read(FILES_KEY) || [];
-            for (const file of allFiles) {
-                if (
-                    file.sourceType === 'subscription' &&
-                    file.sourceName == name
-                ) {
-                    file.sourceName = sub.name;
-                }
-            }
-
-            $.write(allCols, COLLECTIONS_KEY);
-            $.write(allArtifacts, ARTIFACTS_KEY);
-            $.write(allFiles, FILES_KEY);
-            if (isAuthEnabled()) {
-                const ctx = getCurrentUserContext();
-                if (ctx?.userId) {
-                    renameSubInCustomLinks(ctx.userId, name, sub.name);
-                }
-            }
-        }
-        updateByName(allSubs, name, newSub);
-        $.write(allSubs, SUBS_KEY);
-        success(res, newSub);
-    } else {
         failed(
             res,
             new ResourceNotFoundError(
@@ -390,7 +392,456 @@ function updateSubscription(req, res) {
             ),
             404,
         );
+        return;
     }
+
+    const isOldLocal = oldSub.source === 'local';
+    if (apiKey && apiKey.permissions?.subs?.mode === 'selected') {
+        const isPlainBody =
+            sub !== null && typeof sub === 'object' && !Array.isArray(sub);
+        const keys = isPlainBody ? Object.keys(sub) : [];
+        const primaryField = isOldLocal ? 'content' : 'url';
+        const extraFields = Array.isArray(
+            apiKey.permissions?.subs?.allowedFields,
+        )
+            ? apiKey.permissions.subs.allowedFields
+            : [];
+        const allowedFieldSet = new Set([primaryField, ...extraFields]);
+        const invalidKeys = keys.filter((k) => !allowedFieldSet.has(k));
+        if (!isPlainBody || keys.length === 0 || invalidKeys.length > 0) {
+            if (req._subStoreApiAudit) {
+                req._subStoreApiAudit.errorCode = 'INVALID_SCOPED_PATCH_FIELDS';
+            }
+            const allowedText = [...allowedFieldSet].join(', ');
+            failed(
+                res,
+                new RequestInvalidError(
+                    'INVALID_SCOPED_PATCH_FIELDS',
+                    invalidKeys.length > 0
+                        ? `指定范围 API 密钥无权修改字段: ${invalidKeys.join(', ')}（当前${isOldLocal ? '本地' : '远程'}订阅仅允许: ${allowedText}）`
+                        : `请至少传入一个允许修改的字段（当前${isOldLocal ? '本地' : '远程'}订阅仅允许: ${allowedText}）`,
+                ),
+                400,
+            );
+            return;
+        }
+    }
+
+    if (sub && typeof sub === 'object') {
+        delete sub.subscriptions;
+    }
+
+    const previousContent =
+        typeof oldSub.content === 'string' ? oldSub.content : '';
+    const previousStateHash = computeSubStateHash(oldSub);
+    const previousNodeCount = isOldLocal
+        ? countSubscriptionNodes(previousContent)
+        : null;
+
+    if (req._subStoreApiAudit) {
+        req._subStoreApiAudit.contentBeforeHash = previousStateHash;
+        if (isOldLocal) {
+            req._subStoreApiAudit.nodeCountBefore = previousNodeCount;
+        }
+    }
+
+    if (!matchesIfMatchHeader(req.headers?.['if-match'], previousStateHash)) {
+        res.set('ETag', formatEtag(previousStateHash));
+        if (req._subStoreApiAudit) {
+            req._subStoreApiAudit.errorCode = 'CONFLICT';
+        }
+        failed(
+            res,
+            new RequestInvalidError(
+                'CONFLICT',
+                '订阅内容已被其他请求修改（If-Match 与当前 ETag 不一致），请重新拉取后再提交',
+            ),
+            409,
+        );
+        return;
+    }
+
+    let validatedContentInfo = null;
+    if (apiKey && sub.content !== undefined) {
+        try {
+            validatedContentInfo = validateClashYamlContent(sub.content);
+        } catch (err) {
+            sendContentError(req, res, err);
+            return;
+        }
+    }
+
+    if (apiKey && sub.url !== undefined) {
+        try {
+            validateRemoteSubUrl(sub.url);
+        } catch (err) {
+            sendContentError(req, res, err);
+            return;
+        }
+    }
+
+    if (!sub.name) sub.name = oldSub.name;
+    const newSub = {
+        ...oldSub,
+        ...sub,
+    };
+    try {
+        normalizeAgePublicKeyConfig(newSub);
+        normalizeEditorLanguageConfig(newSub);
+        normalizeSubExcludeFilter(newSub);
+    } catch (err) {
+        if (req._subStoreApiAudit) {
+            req._subStoreApiAudit.errorCode = err?.code || 'INVALID_PAYLOAD';
+        }
+        failed(
+            res,
+            err,
+            err?.code === 'INVALID_EXCLUDE_FILTER' ? 400 : undefined,
+        );
+        return;
+    }
+
+    // Check duplicate rename before mutating any state or snapshots
+    if (name !== sub.name && findByName(allSubs, sub.name)) {
+        if (req._subStoreApiAudit) {
+            req._subStoreApiAudit.errorCode = 'DUPLICATE_KEY';
+        }
+        failed(
+            res,
+            new RequestInvalidError(
+                'DUPLICATE_KEY',
+                `Subscription ${sub.name} already exists.`,
+            ),
+            400,
+        );
+        return;
+    }
+
+    const isNewLocal = newSub.source === 'local';
+    const nextContent =
+        typeof newSub.content === 'string' ? newSub.content : '';
+    const previousContentHash = computeContentHash(previousContent);
+    const nextContentHash = validatedContentInfo
+        ? validatedContentInfo.contentHash
+        : computeContentHash(nextContent);
+    const nextContentLength = validatedContentInfo
+        ? validatedContentInfo.contentLength
+        : computeContentLength(nextContent);
+    const nextNodeCount = isNewLocal
+        ? validatedContentInfo
+            ? validatedContentInfo.nodeCount
+            : countSubscriptionNodes(nextContent)
+        : null;
+    const contentChanged = previousContentHash !== nextContentHash;
+    const nextStateHash = computeSubStateHash(newSub);
+    const stateChanged = previousStateHash !== nextStateHash;
+    const now = Date.now();
+    newSub.updatedAt = now;
+
+    const ctx = isAuthEnabled() ? getCurrentUserContext() : null;
+    if (isOldLocal && contentChanged && ctx?.userId) {
+        saveSubSnapshot(ctx.userId, name, previousContent, {
+            source: apiKey ? 'api_key' : 'session',
+            actor: apiKey
+                ? apiKey.name || apiKey.id
+                : req._subStoreUser?.username || '',
+        });
+    }
+
+    $.info(`正在更新订阅： ${name}`);
+    // allow users to update the subscription name
+    if (name !== sub.name) {
+        // update all collections refer to this name
+        const allCols = $.read(COLLECTIONS_KEY) || [];
+        for (const collection of allCols) {
+            const idx = collection.subscriptions.indexOf(name);
+            if (idx !== -1) {
+                collection.subscriptions[idx] = sub.name;
+            }
+        }
+
+        // update all artifacts referring this subscription
+        const allArtifacts = $.read(ARTIFACTS_KEY) || [];
+        for (const artifact of allArtifacts) {
+            if (artifact.type === 'subscription' && artifact.source == name) {
+                artifact.source = sub.name;
+            }
+        }
+        // update all files referring this subscription
+        const allFiles = $.read(FILES_KEY) || [];
+        for (const file of allFiles) {
+            if (file.sourceType === 'subscription' && file.sourceName == name) {
+                file.sourceName = sub.name;
+            }
+        }
+
+        $.write(allCols, COLLECTIONS_KEY);
+        $.write(allArtifacts, ARTIFACTS_KEY);
+        $.write(allFiles, FILES_KEY);
+        if (ctx?.userId) {
+            renameSubInCustomLinks(ctx.userId, name, sub.name);
+            renameSubInApiKeys(ctx.userId, name, sub.name);
+            renameSubSnapshots(ctx.userId, name, sub.name);
+        }
+    }
+    updateByName(allSubs, name, newSub);
+    $.write(allSubs, SUBS_KEY);
+
+    if (req._subStoreApiAudit) {
+        req._subStoreApiAudit.contentAfterHash = nextStateHash;
+        if (isNewLocal) {
+            req._subStoreApiAudit.nodeCountAfter = nextNodeCount;
+        }
+    }
+    res.set('ETag', formatEtag(nextStateHash));
+
+    if (apiKey) {
+        if (isNewLocal) {
+            success(res, {
+                name: newSub.name,
+                displayName: newSub.displayName || '',
+                source: 'local',
+                process: Array.isArray(newSub.process) ? newSub.process : [],
+                updatedAt: now,
+                nodeCount: nextNodeCount,
+                previousNodeCount: previousNodeCount ?? 0,
+                deltaNodeCount: nextNodeCount - (previousNodeCount ?? 0),
+                contentHash: nextContentHash,
+                previousContentHash,
+                contentLength: nextContentLength,
+                changed: contentChanged,
+            });
+            return;
+        }
+        const remoteMeta = extractRemoteUrlMeta(newSub.url ?? '');
+        success(res, {
+            name: newSub.name,
+            displayName: newSub.displayName || '',
+            source: newSub.source || 'remote',
+            process: Array.isArray(newSub.process) ? newSub.process : [],
+            updatedAt: now,
+            host: remoteMeta.host,
+            urlHash: remoteMeta.urlHash,
+            previousUrlHash: previousStateHash,
+            changed: stateChanged,
+        });
+        return;
+    }
+    success(res, newSub);
+}
+
+function upsertSubscriptionNodes(req, res) {
+    const { name } = req.params;
+    const allSubs = $.read(SUBS_KEY);
+    const oldSub = findByName(allSubs, name);
+    if (!oldSub) {
+        if (req._subStoreApiAudit) {
+            req._subStoreApiAudit.errorCode = 'RESOURCE_NOT_FOUND';
+        }
+        failed(
+            res,
+            new ResourceNotFoundError(
+                'RESOURCE_NOT_FOUND',
+                `Subscription ${name} does not exist!`,
+            ),
+            404,
+        );
+        return;
+    }
+    if (oldSub.source !== 'local') {
+        if (req._subStoreApiAudit) {
+            req._subStoreApiAudit.errorCode = 'REMOTE_SUB_NOT_SUPPORTED';
+        }
+        failed(
+            res,
+            new RequestInvalidError(
+                'REMOTE_SUB_NOT_SUPPORTED',
+                '增量节点增删接口仅适用于本地订阅 (source: local)，远程订阅请通过 PATCH /api/sub/:name 更新 url',
+            ),
+            409,
+        );
+        return;
+    }
+
+    const previousContent =
+        typeof oldSub.content === 'string' ? oldSub.content : '';
+    const previousContentHash = computeContentHash(previousContent);
+    const previousNodeCount = countSubscriptionNodes(previousContent);
+    if (req._subStoreApiAudit) {
+        req._subStoreApiAudit.contentBeforeHash = previousContentHash;
+        req._subStoreApiAudit.nodeCountBefore = previousNodeCount;
+    }
+
+    if (!matchesIfMatchHeader(req.headers?.['if-match'], previousContentHash)) {
+        res.set('ETag', formatEtag(previousContentHash));
+        if (req._subStoreApiAudit) {
+            req._subStoreApiAudit.errorCode = 'CONFLICT';
+        }
+        failed(
+            res,
+            new RequestInvalidError(
+                'CONFLICT',
+                '订阅内容已被其他请求修改（If-Match 与当前 ETag 不一致），请重新拉取后再提交',
+            ),
+            409,
+        );
+        return;
+    }
+
+    let result;
+    try {
+        const mode = req.body?.mode ?? 'upsert';
+        const parsedEntries = parseIncrementalNodesBatch(req.body?.nodes);
+        result = applyIncrementalNodeUpsert(
+            previousContent,
+            parsedEntries,
+            mode,
+        );
+    } catch (err) {
+        sendContentError(req, res, err);
+        return;
+    }
+
+    const now = Date.now();
+    const changed = result.contentHash !== previousContentHash;
+    if (changed) {
+        const ctx = isAuthEnabled() ? getCurrentUserContext() : null;
+        if (ctx?.userId) {
+            saveSubSnapshot(ctx.userId, name, previousContent, {
+                source: req._subStoreApiKey ? 'api_key' : 'session',
+                actor: req._subStoreApiKey
+                    ? req._subStoreApiKey.name || req._subStoreApiKey.id
+                    : req._subStoreUser?.username || '',
+            });
+        }
+        oldSub.content = result.content;
+        oldSub.updatedAt = now;
+        $.write(allSubs, SUBS_KEY);
+    }
+
+    if (req._subStoreApiAudit) {
+        req._subStoreApiAudit.contentAfterHash = result.contentHash;
+        req._subStoreApiAudit.nodeCountAfter = result.nodeCount;
+    }
+    res.set('ETag', formatEtag(result.contentHash));
+
+    success(res, {
+        updatedAt: changed ? now : (oldSub.updatedAt ?? null),
+        added: result.added,
+        updated: result.updated,
+        removed: result.removed,
+        skipped: result.skipped,
+        notFound: result.notFound,
+        nodeCount: result.nodeCount,
+        previousNodeCount: result.previousNodeCount,
+        contentHash: result.contentHash,
+        previousContentHash: result.previousContentHash,
+        contentLength: result.contentLength,
+    });
+}
+
+function deleteSubscriptionNodes(req, res) {
+    const { name } = req.params;
+    const allSubs = $.read(SUBS_KEY);
+    const oldSub = findByName(allSubs, name);
+    if (!oldSub) {
+        if (req._subStoreApiAudit) {
+            req._subStoreApiAudit.errorCode = 'RESOURCE_NOT_FOUND';
+        }
+        failed(
+            res,
+            new ResourceNotFoundError(
+                'RESOURCE_NOT_FOUND',
+                `Subscription ${name} does not exist!`,
+            ),
+            404,
+        );
+        return;
+    }
+    if (oldSub.source !== 'local') {
+        if (req._subStoreApiAudit) {
+            req._subStoreApiAudit.errorCode = 'REMOTE_SUB_NOT_SUPPORTED';
+        }
+        failed(
+            res,
+            new RequestInvalidError(
+                'REMOTE_SUB_NOT_SUPPORTED',
+                '增量节点增删接口仅适用于本地订阅 (source: local)，远程订阅请通过 PATCH /api/sub/:name 更新 url',
+            ),
+            409,
+        );
+        return;
+    }
+
+    const previousContent =
+        typeof oldSub.content === 'string' ? oldSub.content : '';
+    const previousContentHash = computeContentHash(previousContent);
+    const previousNodeCount = countSubscriptionNodes(previousContent);
+    if (req._subStoreApiAudit) {
+        req._subStoreApiAudit.contentBeforeHash = previousContentHash;
+        req._subStoreApiAudit.nodeCountBefore = previousNodeCount;
+    }
+
+    if (!matchesIfMatchHeader(req.headers?.['if-match'], previousContentHash)) {
+        res.set('ETag', formatEtag(previousContentHash));
+        if (req._subStoreApiAudit) {
+            req._subStoreApiAudit.errorCode = 'CONFLICT';
+        }
+        failed(
+            res,
+            new RequestInvalidError(
+                'CONFLICT',
+                '订阅内容已被其他请求修改（If-Match 与当前 ETag 不一致），请重新拉取后再提交',
+            ),
+            409,
+        );
+        return;
+    }
+
+    let result;
+    try {
+        result = applyIncrementalNodeDelete(previousContent, req.body?.names);
+    } catch (err) {
+        sendContentError(req, res, err);
+        return;
+    }
+
+    const now = Date.now();
+    const changed = result.contentHash !== previousContentHash;
+    if (changed) {
+        const ctx = isAuthEnabled() ? getCurrentUserContext() : null;
+        if (ctx?.userId) {
+            saveSubSnapshot(ctx.userId, name, previousContent, {
+                source: req._subStoreApiKey ? 'api_key' : 'session',
+                actor: req._subStoreApiKey
+                    ? req._subStoreApiKey.name || req._subStoreApiKey.id
+                    : req._subStoreUser?.username || '',
+            });
+        }
+        oldSub.content = result.content;
+        oldSub.updatedAt = now;
+        $.write(allSubs, SUBS_KEY);
+    }
+
+    if (req._subStoreApiAudit) {
+        req._subStoreApiAudit.contentAfterHash = result.contentHash;
+        req._subStoreApiAudit.nodeCountAfter = result.nodeCount;
+    }
+    res.set('ETag', formatEtag(result.contentHash));
+
+    success(res, {
+        updatedAt: changed ? now : (oldSub.updatedAt ?? null),
+        added: result.added,
+        updated: result.updated,
+        removed: result.removed,
+        skipped: result.skipped,
+        notFound: result.notFound,
+        nodeCount: result.nodeCount,
+        previousNodeCount: result.previousNodeCount,
+        contentHash: result.contentHash,
+        previousContentHash: result.previousContentHash,
+        contentLength: result.contentLength,
+    });
 }
 
 function deleteSubscription(req, res) {
@@ -409,6 +860,17 @@ function deleteSubscription(req, res) {
 
 function getAllSubscriptions(req, res) {
     const allSubs = $.read(SUBS_KEY);
+    if (req._subStoreApiKey) {
+        const filtered = filterSubsForApiKey(
+            req._subStoreApiKey,
+            allSubs || [],
+        );
+        success(
+            res,
+            filtered.map((sub) => buildApiKeySubSummary(sub)),
+        );
+        return;
+    }
     success(res, allSubs);
 }
 
@@ -477,6 +939,13 @@ function deleteSubscriptionItem(name) {
         );
     }
     $.write(allCols, COLLECTIONS_KEY);
+    if (isAuthEnabled()) {
+        const ctx = getCurrentUserContext();
+        if (ctx?.userId) {
+            removeSubFromApiKeys(ctx.userId, name);
+            deleteSubSnapshots(ctx.userId, name);
+        }
+    }
     return sub;
 }
 

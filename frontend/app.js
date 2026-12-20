@@ -59,6 +59,10 @@
     notifyLoading: false,
     notifyBusy: false,
 
+    apiKeys: [],
+    apiKeysLoading: false,
+    apiKeysBusy: false,
+
     localEditor: null,
   };
 
@@ -532,6 +536,20 @@
     }
   }
 
+  async function loadApiKeys() {
+    state.apiKeysLoading = true;
+    if (state.view === 'account') renderCurrentView();
+    try {
+      var list = await apiFetch('/auth/api/keys');
+      state.apiKeys = Array.isArray(list) ? list : [];
+    } catch (err) {
+      showToast('加载 API 密钥列表失败：' + err.message, 'err');
+    } finally {
+      state.apiKeysLoading = false;
+      if (state.view === 'account') renderCurrentView();
+    }
+  }
+
   /* -------------------- Chrome & Navigation -------------------- */
 
   function updateShellChrome() {
@@ -573,6 +591,9 @@
     } else if (nextView === 'account') {
       if (!state.notify && !state.notifyLoading) {
         loadNotifyConfig();
+      }
+      if (!state.apiKeysLoading) {
+        loadApiKeys();
       }
     } else if (nextView === 'admin') {
       loadAdminUsers();
@@ -1224,6 +1245,7 @@
             '<button class="btn btn-primary btn-sm" type="button" data-action="pick-sub-in-export" data-sub-name="' + escapeHtml(sub.name) + '">去出口勾选</button>' +
             '<button class="btn btn-sm" type="button" data-action="preview-sub-nodes" data-sub-name="' + escapeHtml(sub.name) + '">预览</button>' +
             '<button class="btn btn-sm" type="button" data-action="open-edit-sub" data-sub-name="' + escapeHtml(sub.name) + '">编辑</button>' +
+            (isLocal ? '<button class="btn btn-sm" type="button" data-action="open-sub-snapshots" data-sub-name="' + escapeHtml(sub.name) + '">历史快照</button>' : '') +
             '<button class="btn btn-sm btn-danger-outline btn-push-right" type="button" data-action="delete-sub" data-sub-name="' + escapeHtml(sub.name) + '">删除</button>' +
           '</div>' +
         '</article>';
@@ -1262,6 +1284,20 @@
             '<button class="btn btn-sm btn-danger-outline" type="button" data-action="rotate-subkey">重置订阅密钥</button>' +
           '</div>' +
         '</div>' +
+      '</section>' +
+
+      '<section class="card">' +
+        '<div class="card-title-row">' +
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<h2 class="card-title">API 密钥管理</h2>' +
+            '<span class="badge badge-muted">' + state.apiKeys.length + ' / 50</span>' +
+          '</div>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+            '<button class="btn btn-sm" type="button" data-action="open-api-key-audit" data-key-id="">全部审计日志</button>' +
+            '<button class="btn btn-primary btn-sm" type="button" data-action="open-new-api-key"' + (state.apiKeysBusy ? ' disabled' : '') + '>+ 创建 API 密钥</button>' +
+          '</div>' +
+        '</div>' +
+        renderApiKeysCardBody() +
       '</section>' +
 
       '<section class="card">' +
@@ -1308,6 +1344,156 @@
     }
 
     dom.mainContent.innerHTML = html;
+  }
+
+  function formatApiKeyActionsText(actions) {
+    var map = { read: '读取', write: '修改', create: '新建', delete: '删除' };
+    if (!Array.isArray(actions) || actions.length === 0) return '无';
+    return actions.map(function (a) {
+      return map[a] || a;
+    }).join(' / ');
+  }
+
+  function resolveSubLabelByName(subName) {
+    var found = state.subs.find(function (s) {
+      return s && s.name === subName;
+    });
+    return found ? (found.displayName || found.name) : subName;
+  }
+
+  function resolveLinkLabelById(linkId) {
+    var found = state.links.find(function (l) {
+      return l && l.id === linkId;
+    });
+    return found ? (found.name || found.id) : linkId;
+  }
+
+  function renderApiKeyPermTags(permissions) {
+    var p = permissions || {};
+    var subs = p.subs || { mode: 'none', names: [], actions: [] };
+    var links = p.links || { mode: 'none', ids: [], actions: [] };
+    var tags = [];
+
+    if (subs.mode === 'all') {
+      tags.push('<span class="badge badge-ok">全部订阅 · ' + escapeHtml(formatApiKeyActionsText(subs.actions)) + '</span>');
+    } else if (subs.mode === 'selected') {
+      var subNames = Array.isArray(subs.names) ? subs.names : [];
+      var subSummary = subNames.length
+        ? subNames.slice(0, 3).map(resolveSubLabelByName).join('、') + (subNames.length > 3 ? ' 等' + subNames.length + '个' : '')
+        : '无有效订阅';
+      var extraFields = Array.isArray(subs.allowedFields) ? subs.allowedFields : [];
+      var extraLabelMap = { displayName: '显示名', nodePrefix: '前缀', excludeFilter: '排除正则' };
+      var extraText = extraFields.length
+        ? (' +字段:' + extraFields.map(function (f) { return extraLabelMap[f] || f; }).join('/'))
+        : '';
+      tags.push('<span class="badge badge-warn">订阅(' + escapeHtml(subSummary) + ') · ' + escapeHtml(formatApiKeyActionsText(subs.actions) + extraText) + '</span>');
+    }
+
+    if (links.mode === 'all') {
+      tags.push('<span class="badge badge-ok">全部统一出口 · ' + escapeHtml(formatApiKeyActionsText(links.actions)) + '</span>');
+    } else if (links.mode === 'selected') {
+      var linkIds = Array.isArray(links.ids) ? links.ids : [];
+      var linkSummary = linkIds.length
+        ? linkIds.slice(0, 3).map(resolveLinkLabelById).join('、') + (linkIds.length > 3 ? ' 等' + linkIds.length + '个' : '')
+        : '无有效出口';
+      tags.push('<span class="badge badge-warn">出口(' + escapeHtml(linkSummary) + ') · ' + escapeHtml(formatApiKeyActionsText(links.actions)) + '</span>');
+    }
+
+    if (!tags.length) {
+      return '<span class="badge badge-muted">无授权范围</span>';
+    }
+    return '<div class="api-key-perm-tags">' + tags.join('') + '</div>';
+  }
+
+  function renderApiKeysCardBody() {
+    var origin = escapeHtml(location.origin);
+    var exampleHtml =
+      '<details class="advanced-box" style="margin-bottom:14px;">' +
+        '<summary>API 调用示例（支持 Authorization: Bearer 或 X-API-Key 请求头）</summary>' +
+        '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">为保证安全，API 密钥仅允许通过请求头传递，不支持 URL 参数，且仅能访问已授权的订阅或统一出口接口。</div>' +
+        '<div class="api-key-code mono">' +
+          '# 1. 查看当前密钥信息与授权范围\n' +
+          'curl -H "Authorization: Bearer ssak_xxx" ' + origin + '/auth/api/keys/current\n\n' +
+          '# 2. 更新已授权订阅的链接（使用订阅内部标识）\n' +
+          'curl -X PATCH -H "X-API-Key: ssak_xxx" -H "Content-Type: application/json" \\\n' +
+          '  -d \'{"url":"https://example.com/sub"}\' ' + origin + '/api/sub/&lt;订阅标识&gt;\n\n' +
+          '# 3. 更新已授权统一出口的配置（使用出口 ID）\n' +
+          'curl -X PATCH -H "Authorization: Bearer ssak_xxx" -H "Content-Type: application/json" \\\n' +
+          '  -d \'{"enabled":true,"target":"ClashMeta"}\' ' + origin + '/auth/api/links/&lt;出口ID&gt;' +
+        '</div>' +
+      '</details>';
+
+    var hintHtml =
+      '<p class="field-hint" style="margin:0 0 12px;">创建专属 API 密钥并按需授予权限，仅允许外部脚本操作指定订阅储备池或统一出口。完整密钥仅在创建或重置时显示一次。</p>';
+
+    if (state.apiKeysLoading && state.apiKeys.length === 0) {
+      return hintHtml + exampleHtml + '<div class="loading-box" style="padding:18px;">正在加载 API 密钥…</div>';
+    }
+
+    if (state.apiKeys.length === 0) {
+      return hintHtml + exampleHtml + '<div class="empty-box" style="padding:24px 16px;"><p style="margin:0;">尚未创建任何 API 密钥，点击右上角「+ 创建 API 密钥」开始。</p></div>';
+    }
+
+    var rowsHtml = '';
+    var sevenDaysMs = 7 * 86400000;
+    for (var i = 0; i < state.apiKeys.length; i++) {
+      var k = state.apiKeys[i];
+      var now = Date.now();
+      var remainingMs = k.expiresAt ? k.expiresAt - now : null;
+      var expired = Boolean(k.expiresAt && remainingMs <= 0);
+      var expiringSoon = Boolean(k.enabled && k.expiresAt && remainingMs > 0 && remainingMs <= sevenDaysMs);
+      var soonText = '';
+      if (expiringSoon) {
+        var remHours = Math.ceil(remainingMs / 3600000);
+        soonText = remHours >= 24 ? ('剩 ' + Math.ceil(remainingMs / 86400000) + ' 天') : ('剩 ' + remHours + ' 小时');
+      }
+      var statusBadge = !k.enabled
+        ? '<span class="badge badge-err">已停用</span>'
+        : expired
+          ? '<span class="badge badge-err">已过期</span>'
+          : expiringSoon
+            ? '<span class="badge badge-ok">启用中</span> <span class="badge badge-warn">即将过期 · ' + escapeHtml(soonText) + '</span>'
+            : '<span class="badge badge-ok">启用中</span>';
+      var expText = k.expiresAt ? ('到期: ' + formatTimestamp(k.expiresAt)) : '永久有效';
+      var lastUsedText = k.lastUsedAt ? ('最近使用: ' + formatTimestamp(k.lastUsedAt)) : '尚未使用';
+      var writeRateLimit = Number(k.writeRateLimitPerHour || k.rateLimitPerHour || 60);
+      var readRateLimit = Number(k.readRateLimitPerHour || 600);
+      var ipCount = Array.isArray(k.allowedIps) ? k.allowedIps.length : 0;
+      var guardMeta = '写 ' + writeRateLimit + '/h · 读 ' + readRateLimit + '/h · ' + (ipCount > 0 ? ('白名单 ' + ipCount + ' 条') : '不限 IP');
+
+      rowsHtml +=
+        '<tr>' +
+          '<td><strong>' + escapeHtml(k.name) + '</strong><div style="font-size:11px;color:var(--text-muted);margin-top:3px;">' + escapeHtml(guardMeta) + '</div></td>' +
+          '<td class="mono" style="font-size:12px;">' + escapeHtml(k.maskedKey || '••••') + '</td>' +
+          '<td>' + renderApiKeyPermTags(k.permissions) + '</td>' +
+          '<td>' +
+            '<div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;">' + statusBadge + '</div>' +
+            '<div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">调用 ' + Number(k.useCount || 0) + ' 次 · ' + escapeHtml(lastUsedText) + '</div>' +
+            '<div style="font-size:11.5px;color:' + (expiringSoon ? 'var(--warn)' : 'var(--text-muted)') + ';font-weight:' + (expiringSoon ? '600' : '400') + ';">' + escapeHtml(expText) + '</div>' +
+          '</td>' +
+          '<td>' +
+            '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+              '<button class="btn btn-sm" type="button" data-action="open-api-key-guide" data-key-id="' + escapeHtml(k.id) + '">调用指引</button>' +
+              '<button class="btn btn-sm" type="button" data-action="open-api-key-audit" data-key-id="' + escapeHtml(k.id) + '">审计日志</button>' +
+              '<button class="btn btn-sm" type="button" data-action="open-edit-api-key" data-key-id="' + escapeHtml(k.id) + '"' + (state.apiKeysBusy ? ' disabled' : '') + '>编辑权限</button>' +
+              '<button class="btn btn-sm" type="button" data-action="toggle-api-key-enabled" data-key-id="' + escapeHtml(k.id) + '"' + (state.apiKeysBusy ? ' disabled' : '') + '>' + (k.enabled ? '停用' : '启用') + '</button>' +
+              '<button class="btn btn-sm" type="button" data-action="rotate-api-key" data-key-id="' + escapeHtml(k.id) + '"' + (state.apiKeysBusy ? ' disabled' : '') + '>重置密钥</button>' +
+              '<button class="btn btn-sm btn-danger-outline" type="button" data-action="delete-api-key" data-key-id="' + escapeHtml(k.id) + '"' + (state.apiKeysBusy ? ' disabled' : '') + '>删除</button>' +
+            '</div>' +
+          '</td>' +
+        '</tr>';
+    }
+
+    return (
+      hintHtml +
+      exampleHtml +
+      '<div class="table-wrap">' +
+        '<table>' +
+          '<thead><tr><th>名称</th><th>密钥预览</th><th>授权范围与权限</th><th>状态 / 使用统计</th><th>操作</th></tr></thead>' +
+          '<tbody>' + rowsHtml + '</tbody>' +
+        '</table>' +
+      '</div>'
+    );
   }
 
   function renderTelegramNotifyCardBody() {
@@ -1584,6 +1770,570 @@
           '<button class="btn btn-primary" type="submit">' + (isEdit ? '保存配置' : '立即创建') + '</button>' +
         '</div>' +
       '</form>',
+    );
+  }
+
+  function toLocalDateTimeInputValue(ts) {
+    if (!ts) return '';
+    var d = new Date(ts);
+    if (isNaN(d.getTime())) return '';
+    var pad = function (n) {
+      return n < 10 ? '0' + n : String(n);
+    };
+    return (
+      d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+      'T' + pad(d.getHours()) + ':' + pad(d.getMinutes())
+    );
+  }
+
+  function syncApiKeyScopeSection(prefix) {
+    var form = document.getElementById('apiKeyForm');
+    if (!form) return;
+    var modeSel = form.querySelector('[name="' + prefix + 'Mode"]');
+    var mode = modeSel ? modeSel.value : 'none';
+    var listWrap = document.getElementById('apiKey_' + prefix + '_listWrap');
+    var actionsWrap = document.getElementById('apiKey_' + prefix + '_actionsWrap');
+    var createChk = form.querySelector('[name="' + prefix + 'Action"][value="create"]');
+    if (listWrap) {
+      listWrap.classList.toggle('hidden', mode !== 'selected');
+    }
+    if (actionsWrap) {
+      actionsWrap.classList.toggle('hidden', mode === 'none');
+    }
+    if (createChk) {
+      var allowCreate = mode === 'all';
+      createChk.disabled = !allowCreate;
+      if (!allowCreate) createChk.checked = false;
+    }
+    var linksModeSel = form.querySelector('[name="linksMode"]');
+    var subsModeSel = form.querySelector('[name="subsMode"]');
+    var sMode = subsModeSel ? subsModeSel.value : 'none';
+    var lMode = linksModeSel ? linksModeSel.value : 'none';
+    var linksHint = document.getElementById('apiKey_links_onlyHint');
+    if (linksHint) {
+      linksHint.classList.toggle('hidden', !(lMode !== 'none' && sMode === 'none'));
+    }
+    var subsWriteChk = form.querySelector('[name="subsAction"][value="write"]');
+    var extraFieldsWrap = document.getElementById('apiKey_subs_extraFieldsWrap');
+    if (extraFieldsWrap) {
+      var showExtra = sMode === 'selected' && Boolean(subsWriteChk && subsWriteChk.checked);
+      extraFieldsWrap.classList.toggle('hidden', !showExtra);
+      if (!showExtra) {
+        extraFieldsWrap.querySelectorAll('input[name="subsAllowedFields"]').forEach(function (chk) {
+          chk.checked = false;
+        });
+      }
+    }
+  }
+
+  function buildApiKeyActionCheckboxes(prefix, mode, actions) {
+    var set = {};
+    (Array.isArray(actions) ? actions : []).forEach(function (a) {
+      set[a] = true;
+    });
+    var defs = [
+      { value: 'read', label: '读取 (read)' },
+      { value: 'write', label: '修改 (write)' },
+      { value: 'create', label: '新建 (create，仅全部范围)' },
+      { value: 'delete', label: '删除 (delete)' },
+    ];
+    return defs.map(function (d) {
+      var disabled = d.value === 'create' && mode !== 'all';
+      var checked = Boolean(set[d.value]) && !disabled;
+      return (
+        '<label class="api-key-action-item">' +
+          '<input type="checkbox" name="' + prefix + 'Action" value="' + d.value + '"' +
+            (checked ? ' checked' : '') +
+            (disabled ? ' disabled' : '') +
+          ' />' +
+          '<span>' + escapeHtml(d.label) + '</span>' +
+        '</label>'
+      );
+    }).join('');
+  }
+
+  function openApiKeyModal(existingKey) {
+    var isEdit = Boolean(existingKey);
+    var perms = (existingKey && existingKey.permissions) || {};
+    var subsScope = perms.subs || { mode: 'none', names: [], actions: [] };
+    var linksScope = perms.links || { mode: 'none', ids: [], actions: [] };
+    var selectedSubMap = {};
+    (Array.isArray(subsScope.names) ? subsScope.names : []).forEach(function (n) {
+      selectedSubMap[n] = true;
+    });
+    var selectedLinkMap = {};
+    (Array.isArray(linksScope.ids) ? linksScope.ids : []).forEach(function (id) {
+      selectedLinkMap[id] = true;
+    });
+
+    var subsListHtml = '';
+    if (state.subs.length === 0) {
+      subsListHtml = '<div style="font-size:12px;color:var(--text-muted);padding:6px 0;">当前名下暂无订阅，请先在「订阅储备池」添加订阅。</div>';
+    } else {
+      subsListHtml = state.subs.map(function (s) {
+        var name = s.name;
+        var label = s.displayName || s.name;
+        return (
+          '<label class="api-key-scope-item">' +
+            '<input type="checkbox" name="subsNames" value="' + escapeHtml(name) + '"' + (selectedSubMap[name] ? ' checked' : '') + ' />' +
+            '<span><strong>' + escapeHtml(label) + '</strong> <span class="mono" style="color:var(--text-muted);font-size:11.5px;">(' + escapeHtml(name) + ')</span></span>' +
+          '</label>'
+        );
+      }).join('');
+    }
+
+    var linksListHtml = '';
+    if (state.links.length === 0) {
+      linksListHtml = '<div style="font-size:12px;color:var(--text-muted);padding:6px 0;">当前名下暂无统一出口链接，请先在「统一出口」创建。</div>';
+    } else {
+      linksListHtml = state.links.map(function (l) {
+        var label = l.name || l.id;
+        return (
+          '<label class="api-key-scope-item">' +
+            '<input type="checkbox" name="linksIds" value="' + escapeHtml(l.id) + '"' + (selectedLinkMap[l.id] ? ' checked' : '') + ' />' +
+            '<span><strong>' + escapeHtml(label) + '</strong> <span class="mono" style="color:var(--text-muted);font-size:11.5px;">(' + escapeHtml(l.id) + ')</span></span>' +
+          '</label>'
+        );
+      }).join('');
+    }
+
+    var expVal = existingKey && existingKey.expiresAt ? toLocalDateTimeInputValue(existingKey.expiresAt) : '';
+    var writeRateLimitVal = existingKey ? Number(existingKey.writeRateLimitPerHour || existingKey.rateLimitPerHour || 60) : 60;
+    var readRateLimitVal = existingKey ? Number(existingKey.readRateLimitPerHour || 600) : 600;
+    var allowedIpsVal = existingKey && Array.isArray(existingKey.allowedIps) ? existingKey.allowedIps.join('\n') : '';
+    var showLinksOnlyHint = linksScope.mode !== 'none' && subsScope.mode === 'none';
+    var extraFieldsMap = {};
+    (Array.isArray(subsScope.allowedFields) ? subsScope.allowedFields : []).forEach(function (f) {
+      extraFieldsMap[f] = true;
+    });
+    var showExtraFields =
+      subsScope.mode === 'selected' &&
+      Array.isArray(subsScope.actions) &&
+      subsScope.actions.indexOf('write') !== -1;
+
+    openModal(
+      '<div class="modal-header">' +
+        '<h3>' + (isEdit ? '编辑 API 密钥权限' : '创建 API 密钥') + '</h3>' +
+        '<button class="icon-btn" type="button" data-action="close-modal">✕</button>' +
+      '</div>' +
+      '<form id="apiKeyForm">' +
+        '<input type="hidden" name="keyId" value="' + escapeHtml(isEdit ? existingKey.id : '') + '" />' +
+        '<div class="form-grid-2">' +
+          '<div class="field">' +
+            '<label>密钥名称</label>' +
+            '<input class="input" name="name" required maxlength="64" placeholder="例如：PopVPN 节点刷新脚本" value="' + escapeHtml(isEdit ? existingKey.name : '') + '" />' +
+          '</div>' +
+          '<div class="field">' +
+            '<label>过期时间（可选，留空表示永久有效）</label>' +
+            '<input class="input" type="datetime-local" name="expiresAt" value="' + escapeHtml(expVal) + '" />' +
+          '</div>' +
+        '</div>' +
+
+        '<div class="api-key-perm-box">' +
+          '<div class="api-key-perm-head">' +
+            '<strong>订阅储备池权限</strong>' +
+            '<select class="select" name="subsMode" style="width:auto;min-width:190px;">' +
+              '<option value="none"' + (subsScope.mode === 'none' ? ' selected' : '') + '>不授权</option>' +
+              '<option value="selected"' + (subsScope.mode === 'selected' ? ' selected' : '') + '>仅指定订阅（按类型限制字段）</option>' +
+              '<option value="all"' + (subsScope.mode === 'all' ? ' selected' : '') + '>全部订阅（含未来新建）</option>' +
+            '</select>' +
+          '</div>' +
+          '<div id="apiKey_subs_listWrap" class="' + (subsScope.mode === 'selected' ? '' : 'hidden') + '" style="margin-top:10px;">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:8px;flex-wrap:wrap;">' +
+              '<span style="font-size:12px;color:var(--text-muted);">勾选允许操作的订阅（指定范围写默认：本地仅 content、远程仅 url）：</span>' +
+              '<div style="display:flex;gap:6px;">' +
+                '<button class="chip-btn" type="button" data-action="api-key-select-scope" data-target="subsNames" data-checked="true">全选</button>' +
+                '<button class="chip-btn" type="button" data-action="api-key-select-scope" data-target="subsNames" data-checked="false">清空</button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="api-key-scope-list">' + subsListHtml + '</div>' +
+          '</div>' +
+          '<div id="apiKey_subs_actionsWrap" class="' + (subsScope.mode === 'none' ? 'hidden' : '') + '" style="margin-top:10px;">' +
+            '<div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">允许的操作：</div>' +
+            '<div class="api-key-action-row">' + buildApiKeyActionCheckboxes('subs', subsScope.mode, subsScope.actions) + '</div>' +
+          '</div>' +
+          '<div id="apiKey_subs_extraFieldsWrap" class="' + (showExtraFields ? '' : 'hidden') + '" style="margin-top:10px;">' +
+            '<div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">额外允许修改的元数据字段（默认全关，未勾选出现即 400）：</div>' +
+            '<div class="api-key-action-row">' +
+              '<label class="api-key-action-item"><input type="checkbox" name="subsAllowedFields" value="displayName"' + (extraFieldsMap.displayName ? ' checked' : '') + ' /><span>显示名称 (displayName)</span></label>' +
+              '<label class="api-key-action-item"><input type="checkbox" name="subsAllowedFields" value="nodePrefix"' + (extraFieldsMap.nodePrefix ? ' checked' : '') + ' /><span>节点前缀 (nodePrefix)</span></label>' +
+              '<label class="api-key-action-item"><input type="checkbox" name="subsAllowedFields" value="excludeFilter"' + (extraFieldsMap.excludeFilter ? ' checked' : '') + ' /><span>排除正则 (excludeFilter)</span></label>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+
+        '<div class="api-key-perm-box">' +
+          '<div class="api-key-perm-head">' +
+            '<strong>统一出口权限</strong>' +
+            '<select class="select" name="linksMode" style="width:auto;min-width:190px;">' +
+              '<option value="none"' + (linksScope.mode === 'none' ? ' selected' : '') + '>不授权</option>' +
+              '<option value="selected"' + (linksScope.mode === 'selected' ? ' selected' : '') + '>仅指定统一出口</option>' +
+              '<option value="all"' + (linksScope.mode === 'all' ? ' selected' : '') + '>全部统一出口（含未来新建）</option>' +
+            '</select>' +
+          '</div>' +
+          '<div id="apiKey_links_onlyHint" class="api-key-hint-warn' + (showLinksOnlyHint ? '' : ' hidden') + '">提示：仅授权统一出口时，如需通过 API 查询可用节点池（GET /auth/api/nodes）以更新节点勾选，请同时在上方授予订阅储备池的 read 权限。</div>' +
+          '<div id="apiKey_links_listWrap" class="' + (linksScope.mode === 'selected' ? '' : 'hidden') + '" style="margin-top:10px;">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:8px;flex-wrap:wrap;">' +
+              '<span style="font-size:12px;color:var(--text-muted);">勾选允许操作的统一出口：</span>' +
+              '<div style="display:flex;gap:6px;">' +
+                '<button class="chip-btn" type="button" data-action="api-key-select-scope" data-target="linksIds" data-checked="true">全选</button>' +
+                '<button class="chip-btn" type="button" data-action="api-key-select-scope" data-target="linksIds" data-checked="false">清空</button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="api-key-scope-list">' + linksListHtml + '</div>' +
+          '</div>' +
+          '<div id="apiKey_links_actionsWrap" class="' + (linksScope.mode === 'none' ? 'hidden' : '') + '" style="margin-top:10px;">' +
+            '<div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">允许的操作：</div>' +
+            '<div class="api-key-action-row">' + buildApiKeyActionCheckboxes('links', linksScope.mode, linksScope.actions) + '</div>' +
+          '</div>' +
+        '</div>' +
+
+        '<details class="advanced-box">' +
+          '<summary>安全限制（读写独立限流 / 可选 IP 白名单）</summary>' +
+          '<div class="form-grid-2">' +
+            '<div class="field">' +
+              '<label>写接口限流（次/小时）</label>' +
+              '<input class="input" type="number" name="writeRateLimitPerHour" min="1" max="10000" value="' + writeRateLimitVal + '" />' +
+              '<div class="field-hint">默认 60 次/小时，超限返回 429 + Retry-After</div>' +
+            '</div>' +
+            '<div class="field">' +
+              '<label>读/下载接口限流（次/小时）</label>' +
+              '<input class="input" type="number" name="readRateLimitPerHour" min="1" max="100000" value="' + readRateLimitVal + '" />' +
+              '<div class="field-hint">默认 600 次/小时，与写限流分开计算</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="field">' +
+            '<label>来源 IP 白名单（可选，默认不限制）</label>' +
+            '<textarea class="textarea mono" name="allowedIps" rows="2" placeholder="留空不限制；支持 IPv4 / IPv6 / CIDR，逗号或换行分隔">' + escapeHtml(allowedIpsVal) + '</textarea>' +
+            '<div class="field-hint">若外部调用方出口 IP 会变化，请保持留空</div>' +
+          '</div>' +
+        '</details>' +
+
+        '<div class="modal-footer">' +
+          '<button class="btn" type="button" data-action="close-modal">取消</button>' +
+          '<button class="btn btn-primary" type="submit">' + (isEdit ? '保存权限配置' : '立即生成密钥') + '</button>' +
+        '</div>' +
+      '</form>',
+      true,
+    );
+  }
+
+  function openApiKeyGuideModal(keyRecord) {
+    var perms = (keyRecord && keyRecord.permissions) || {};
+    var subsScope = perms.subs || { mode: 'none', names: [], actions: [] };
+    var linksScope = perms.links || { mode: 'none', ids: [], actions: [] };
+    var origin = location.origin;
+    var placeholderKey = (keyRecord && keyRecord.keyPrefix ? keyRecord.keyPrefix : 'ssak_') + '<你的完整密钥>';
+
+    var blocks = [];
+    blocks.push({
+      title: '1. 自检密钥信息与授权范围',
+      cmd: 'curl -H "Authorization: Bearer ' + placeholderKey + '" "' + origin + '/auth/api/keys/current"',
+    });
+
+    var subIdsHtml = '';
+    if (subsScope.mode !== 'none') {
+      var targetSubs = subsScope.mode === 'all'
+        ? state.subs.slice(0, 5)
+        : (subsScope.names || []).map(function (name) {
+            return state.subs.find(function (s) { return s.name === name; }) || { name: name, displayName: name };
+          });
+      if (targetSubs.length > 0) {
+        subIdsHtml =
+          '<div class="field"><label>授权订阅内部标识</label><div class="api-key-id-list">' +
+          targetSubs.map(function (s) {
+            var label = s.displayName || s.name;
+            return '<div class="api-key-id-row"><span><strong>' + escapeHtml(label) + '</strong> <span class="mono" style="color:var(--text-muted);">' + escapeHtml(s.name) + '</span></span>' +
+              '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="' + escapeHtml(s.name) + '" data-copy-msg="订阅标识已复制">复制标识</button></div>';
+          }).join('') +
+          '</div></div>';
+      }
+      var exampleSubObj = targetSubs[0] || { name: '<订阅标识>', source: 'local' };
+      var exampleSub = exampleSubObj.name || '<订阅标识>';
+      var isExampleLocal = exampleSubObj.source === 'local';
+      var encSub = encodeURIComponent(exampleSub);
+      if (subsScope.actions.indexOf('read') !== -1) {
+        blocks.push({
+          title: '查看订阅脱敏摘要与 ETag（本地无 content，远程无 url 明文）',
+          cmd: 'curl -i -H "Authorization: Bearer ' + placeholderKey + '" "' + origin + '/api/sub/' + encSub + '"',
+        });
+      }
+      if (subsScope.actions.indexOf('write') !== -1) {
+        if (isExampleLocal) {
+          blocks.push({
+            title: '全量替换本地订阅 Clash YAML（带并发保护 If-Match）',
+            cmd:
+              'curl -X PATCH -H "Authorization: Bearer ' + placeholderKey + '" \\\n' +
+              '  -H "Content-Type: application/json" \\\n' +
+              '  -H \'If-Match: "<上次GET返回的contentHash>"\' \\\n' +
+              '  -d \'{"content":"proxies:\\n  - {name: 节点A, type: ss, server: 1.2.3.4, port: 8388, cipher: aes-128-gcm, password: pwd}"}\' \\\n' +
+              '  "' + origin + '/api/sub/' + encSub + '"',
+          });
+          blocks.push({
+            title: '增量新增/覆盖节点（mode: upsert 或 append-only，仅本地订阅）',
+            cmd:
+              'curl -X POST -H "Authorization: Bearer ' + placeholderKey + '" \\\n' +
+              '  -H "Content-Type: application/json" \\\n' +
+              '  -d \'{"mode":"upsert","nodes":["ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.2.3.4:8388#NodeA"]}\' \\\n' +
+              '  "' + origin + '/api/sub/' + encSub + '/nodes"',
+          });
+          blocks.push({
+            title: '增量按名称删除节点（兼容 POST .../nodes/delete 与 DELETE .../nodes）',
+            cmd:
+              'curl -X POST -H "Authorization: Bearer ' + placeholderKey + '" \\\n' +
+              '  -H "Content-Type: application/json" \\\n' +
+              '  -d \'{"names":["NodeA"]}\' \\\n' +
+              '  "' + origin + '/api/sub/' + encSub + '/nodes/delete"',
+          });
+        } else {
+          blocks.push({
+            title: '更新远程订阅 url（带并发保护 If-Match）',
+            cmd:
+              'curl -X PATCH -H "Authorization: Bearer ' + placeholderKey + '" \\\n' +
+              '  -H "Content-Type: application/json" \\\n' +
+              '  -H \'If-Match: "<上次GET返回的urlHash>"\' \\\n' +
+              '  -d \'{"url":"https://provider.example.com/sub?token=xxx"}\' \\\n' +
+              '  "' + origin + '/api/sub/' + encSub + '"',
+          });
+        }
+      }
+    }
+
+    var linkIdsHtml = '';
+    if (linksScope.mode !== 'none') {
+      var targetLinks = linksScope.mode === 'all'
+        ? state.links.slice(0, 5)
+        : (linksScope.ids || []).map(function (id) {
+            return state.links.find(function (l) { return l.id === id; }) || { id: id, name: id };
+          });
+      if (targetLinks.length > 0) {
+        linkIdsHtml =
+          '<div class="field"><label>授权统一出口 ID</label><div class="api-key-id-list">' +
+          targetLinks.map(function (l) {
+            return '<div class="api-key-id-row"><span><strong>' + escapeHtml(l.name || l.id) + '</strong> <span class="mono" style="color:var(--text-muted);">' + escapeHtml(l.id) + '</span></span>' +
+              '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="' + escapeHtml(l.id) + '" data-copy-msg="出口 ID 已复制">复制 ID</button></div>';
+          }).join('') +
+          '</div></div>';
+      }
+      var exampleLink = (targetLinks[0] && targetLinks[0].id) || '<出口ID>';
+      if (linksScope.actions.indexOf('read') !== -1) {
+        blocks.push({
+          title: '查看统一出口配置',
+          cmd: 'curl -H "Authorization: Bearer ' + placeholderKey + '" "' + origin + '/auth/api/links/' + encodeURIComponent(exampleLink) + '"',
+        });
+      }
+      if (linksScope.actions.indexOf('write') !== -1) {
+        blocks.push({
+          title: '修改统一出口配置',
+          cmd:
+            'curl -X PATCH -H "Authorization: Bearer ' + placeholderKey + '" \\\n' +
+            '  -H "Content-Type: application/json" \\\n' +
+            '  -d \'{"enabled":true,"target":"ClashMeta"}\' \\\n' +
+            '  "' + origin + '/auth/api/links/' + encodeURIComponent(exampleLink) + '"',
+        });
+      }
+    }
+
+    var cmdsHtml = blocks.map(function (b) {
+      return (
+        '<div class="field">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;">' +
+            '<label style="margin:0;">' + escapeHtml(b.title) + '</label>' +
+            '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="' + escapeHtml(b.cmd) + '" data-copy-msg="命令已复制">复制命令</button>' +
+          '</div>' +
+          '<div class="api-key-code mono">' + escapeHtml(b.cmd) + '</div>' +
+        '</div>'
+      );
+    }).join('');
+
+    openModal(
+      '<div class="modal-header">' +
+        '<h3>调用指引 · ' + escapeHtml((keyRecord && keyRecord.name) || '') + '</h3>' +
+        '<button class="icon-btn" type="button" data-action="close-modal">✕</button>' +
+      '</div>' +
+      subIdsHtml +
+      linkIdsHtml +
+      cmdsHtml +
+      '<div class="modal-footer">' +
+        '<button class="btn btn-primary" type="button" data-action="close-modal">关闭</button>' +
+      '</div>',
+      true,
+    );
+  }
+
+  async function openApiKeyAuditModal(keyId) {
+    var keyRecord = keyId
+      ? state.apiKeys.find(function (k) { return k.id === keyId; })
+      : null;
+    var title = keyRecord ? ('审计日志 · ' + keyRecord.name) : '全部 API 密钥审计日志';
+
+    openModal(
+      '<div class="modal-header">' +
+        '<h3>' + escapeHtml(title) + '</h3>' +
+        '<button class="icon-btn" type="button" data-action="close-modal">✕</button>' +
+      '</div>' +
+      '<div id="apiKeyAuditBody"><div class="loading-box" style="padding:18px;">正在加载审计日志…</div></div>' +
+      '<div class="modal-footer">' +
+        '<button class="btn btn-sm" type="button" data-action="open-api-key-audit" data-key-id="' + escapeHtml(keyId || '') + '">↻ 刷新</button>' +
+        '<button class="btn btn-primary" type="button" data-action="close-modal">关闭</button>' +
+      '</div>',
+      true,
+    );
+
+    try {
+      var qs = '?limit=50' + (keyId ? '&keyId=' + encodeURIComponent(keyId) : '');
+      var logs = await apiFetch('/auth/api/keys/audit' + qs);
+      var container = document.getElementById('apiKeyAuditBody');
+      if (!container) return;
+      if (!Array.isArray(logs) || logs.length === 0) {
+        container.innerHTML = '<div class="empty-box" style="padding:24px;"><p style="margin:0;">暂无调用记录</p></div>';
+        return;
+      }
+      var rows = logs.map(function (item) {
+        var ok = item.statusCode >= 200 && item.statusCode < 400;
+        var hashChange = '';
+        if (item.contentAfterHash) {
+          var bHash = item.contentBeforeHash ? item.contentBeforeHash.slice(0, 8) : '-';
+          var aHash = item.contentAfterHash.slice(0, 8);
+          hashChange = '<div class="mono" style="font-size:11px;color:var(--text-muted);">' + escapeHtml(bHash + ' → ' + aHash) + '</div>';
+          if (typeof item.nodeCountAfter === 'number') {
+            hashChange += '<div style="font-size:11px;color:var(--text-muted);">节点 ' +
+              (typeof item.nodeCountBefore === 'number' ? item.nodeCountBefore : '-') + ' → ' + item.nodeCountAfter + '</div>';
+          }
+        }
+        return (
+          '<tr>' +
+            '<td style="white-space:nowrap;font-size:12px;">' + escapeHtml(formatTimestamp(item.timestamp)) + '</td>' +
+            '<td><strong>' + escapeHtml(item.keyName || item.keyPrefix || item.keyId) + '</strong></td>' +
+            '<td class="mono" style="font-size:11.5px;">' + escapeHtml(item.method + ' ' + item.path) + '</td>' +
+            '<td class="mono" style="font-size:11.5px;">' + escapeHtml(item.targetId || '-') + '</td>' +
+            '<td><span class="badge ' + (ok ? 'badge-ok' : 'badge-err') + '">' + item.statusCode + '</span>' +
+              (item.errorCode ? '<div style="font-size:10.5px;color:var(--danger);margin-top:2px;">' + escapeHtml(item.errorCode) + '</div>' : '') +
+            '</td>' +
+            '<td class="mono" style="font-size:11.5px;">' + escapeHtml(item.ip || '-') + '</td>' +
+            '<td>' + (hashChange || '<span style="color:var(--text-faint);">-</span>') + '</td>' +
+          '</tr>'
+        );
+      }).join('');
+      container.innerHTML =
+        '<div class="field-hint" style="margin:0 0 10px;">仅记录调用元数据、状态码、来源 IP 及 content 前后哈希与节点数，不保存密钥明文或订阅正文。</div>' +
+        '<div class="table-wrap"><table><thead><tr><th>时间</th><th>密钥</th><th>请求</th><th>目标</th><th>结果</th><th>来源 IP</th><th>内容变更</th></tr></thead><tbody>' +
+        rows +
+        '</tbody></table></div>';
+    } catch (err) {
+      var errBox = document.getElementById('apiKeyAuditBody');
+      if (errBox) {
+        errBox.innerHTML = '<div class="sub-card-err">加载失败：' + escapeHtml(err.message) + '</div>';
+      }
+    }
+  }
+
+  async function openSubSnapshotsModal(subName) {
+    var sub = state.subs.find(function (s) { return s.name === subName; });
+    var title = '历史快照 · ' + ((sub && sub.displayName) || subName);
+
+    openModal(
+      '<div class="modal-header">' +
+        '<h3>' + escapeHtml(title) + '</h3>' +
+        '<button class="icon-btn" type="button" data-action="close-modal">✕</button>' +
+      '</div>' +
+      '<div id="subSnapshotsBody"><div class="loading-box" style="padding:18px;">正在加载历史快照…</div></div>' +
+      '<div class="modal-footer">' +
+        '<button class="btn btn-primary" type="button" data-action="close-modal">关闭</button>' +
+      '</div>',
+      true,
+    );
+
+    try {
+      var data = await apiFetch('/auth/api/sub-snapshots/' + encodeURIComponent(subName));
+      var container = document.getElementById('subSnapshotsBody');
+      if (!container) return;
+      var cur = data.current || {};
+      var snaps = Array.isArray(data.snapshots) ? data.snapshots : [];
+
+      var currentHtml =
+        '<div class="api-key-perm-box" style="margin-bottom:12px;">' +
+          '<div style="font-size:12.5px;"><strong>当前生效版本：</strong>' +
+            escapeHtml(String(cur.nodeCount ?? 0)) + ' 节点 · ' +
+            escapeHtml(formatBytes(cur.contentLength || 0)) + ' · ' +
+            'Hash <span class="mono">' + escapeHtml(String(cur.contentHash || '').slice(0, 12)) + '</span>' +
+            (cur.updatedAt ? (' · 更新于 ' + escapeHtml(formatTimestamp(cur.updatedAt))) : '') +
+          '</div>' +
+        '</div>';
+
+      if (snaps.length === 0) {
+        container.innerHTML = currentHtml + '<div class="empty-box" style="padding:20px;"><p style="margin:0;">暂无历史快照（每次修改订阅内容时自动保留最近 3 版）。</p></div>';
+        return;
+      }
+
+      var rows = snaps.map(function (s) {
+        var sourceLabel = s.source === 'api_key' ? 'API 密钥' : (s.source === 'rollback' ? '回滚前备份' : '控制台');
+        return (
+          '<tr>' +
+            '<td style="white-space:nowrap;font-size:12px;">' + escapeHtml(formatTimestamp(s.createdAt)) + '</td>' +
+            '<td>' + escapeHtml(String(s.nodeCount ?? 0)) + ' 节点 · ' + escapeHtml(formatBytes(s.contentLength || 0)) + '</td>' +
+            '<td class="mono" style="font-size:12px;">' + escapeHtml(String(s.contentHash || '').slice(0, 12)) + '</td>' +
+            '<td style="font-size:12px;">' + escapeHtml(sourceLabel + (s.actor ? ' (' + s.actor + ')' : '')) + '</td>' +
+            '<td><button class="btn btn-sm btn-primary" type="button" data-action="rollback-sub-snapshot" data-sub-name="' + escapeHtml(subName) + '" data-snapshot-id="' + escapeHtml(s.id) + '">回滚到此版本</button></td>' +
+          '</tr>'
+        );
+      }).join('');
+
+      container.innerHTML =
+        currentHtml +
+        '<div class="table-wrap"><table><thead><tr><th>快照时间</th><th>节点 / 大小</th><th>SHA-256</th><th>变更来源</th><th>操作</th></tr></thead><tbody>' +
+        rows +
+        '</tbody></table></div>';
+    } catch (err) {
+      var errBox = document.getElementById('subSnapshotsBody');
+      if (errBox) {
+        errBox.innerHTML = '<div class="sub-card-err">加载失败：' + escapeHtml(err.message) + '</div>';
+      }
+    }
+  }
+
+  function openApiKeySecretModal(keyRecord, secret, isRotate) {
+    var perms = (keyRecord && keyRecord.permissions) || {};
+    var subsScope = perms.subs || { mode: 'none', names: [], actions: [] };
+    var linksScope = perms.links || { mode: 'none', ids: [], actions: [] };
+    var curlSample = 'curl -H "Authorization: Bearer ' + secret + '" ' + location.origin + '/auth/api/keys/current';
+    if (subsScope.mode === 'selected' && subsScope.names && subsScope.names[0]) {
+      curlSample =
+        'curl -H "Authorization: Bearer ' + secret + '" ' +
+        location.origin + '/api/sub/' + encodeURIComponent(subsScope.names[0]);
+    } else if (linksScope.mode === 'selected' && linksScope.ids && linksScope.ids[0]) {
+      curlSample =
+        'curl -H "Authorization: Bearer ' + secret + '" ' +
+        location.origin + '/auth/api/links/' + encodeURIComponent(linksScope.ids[0]);
+    }
+
+    openModal(
+      '<div class="modal-header">' +
+        '<h3>' + (isRotate ? 'API 密钥已重置' : 'API 密钥已创建') + '</h3>' +
+        '<button class="icon-btn" type="button" data-action="close-modal">✕</button>' +
+      '</div>' +
+      '<div class="api-key-secret-warn">请立即复制并妥善保存此密钥。关闭窗口后将无法再次查看完整密钥，丢失只能重置。</div>' +
+      '<div class="field">' +
+        '<label>密钥名称</label>' +
+        '<div style="font-weight:700;">' + escapeHtml((keyRecord && keyRecord.name) || '-') + '</div>' +
+      '</div>' +
+      '<div class="field">' +
+        '<label>完整密钥（仅本次显示）</label>' +
+        '<div class="export-url-box">' +
+          '<span class="export-url-text mono">' + escapeHtml(secret) + '</span>' +
+          '<button class="btn btn-primary btn-sm" type="button" data-action="copy-text" data-copy="' + escapeHtml(secret) + '" data-copy-msg="API 密钥已复制">复制密钥</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="field">' +
+        '<label>快速测试命令</label>' +
+        '<div class="api-key-code mono">' + escapeHtml(curlSample) + '</div>' +
+        '<div style="margin-top:8px;">' +
+          '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="' + escapeHtml(curlSample) + '" data-copy-msg="测试命令已复制">复制测试命令</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="modal-footer">' +
+        '<button class="btn btn-primary" type="button" data-action="close-modal">我已妥善保存，关闭</button>' +
+      '</div>',
     );
   }
 
@@ -2865,6 +3615,151 @@
       return;
     }
 
+    if (action === 'open-new-api-key') {
+      openApiKeyModal(null);
+      return;
+    }
+
+    if (action === 'open-edit-api-key') {
+      var keyToEdit = state.apiKeys.find(function (k) {
+        return k.id === el.dataset.keyId;
+      });
+      if (keyToEdit) openApiKeyModal(keyToEdit);
+      return;
+    }
+
+    if (action === 'open-api-key-guide') {
+      var keyForGuide = state.apiKeys.find(function (k) {
+        return k.id === el.dataset.keyId;
+      });
+      if (keyForGuide) openApiKeyGuideModal(keyForGuide);
+      return;
+    }
+
+    if (action === 'open-api-key-audit') {
+      openApiKeyAuditModal(el.dataset.keyId || '');
+      return;
+    }
+
+    if (action === 'open-sub-snapshots') {
+      if (el.dataset.subName) openSubSnapshotsModal(el.dataset.subName);
+      return;
+    }
+
+    if (action === 'rollback-sub-snapshot') {
+      var rbSub = el.dataset.subName;
+      var rbSnapId = el.dataset.snapshotId;
+      if (!rbSub || !rbSnapId) return;
+      if (!window.confirm('确定将订阅回滚到此历史快照吗？当前版本会自动备份到快照列表。')) return;
+      try {
+        var rbRes = await apiFetch('/auth/api/sub-snapshots/' + encodeURIComponent(rbSub) + '/rollback', {
+          method: 'POST',
+          body: { snapshotId: rbSnapId },
+        });
+        showToast('已回滚到历史版本（共 ' + rbRes.nodeCount + ' 节点）', 'ok');
+        await loadCoreData();
+        await loadNodePool({ refresh: true, subName: rbSub });
+        openSubSnapshotsModal(rbSub);
+      } catch (err) {
+        showToast('回滚失败：' + err.message, 'err');
+      }
+      return;
+    }
+
+    if (action === 'api-key-select-scope') {
+      var scopeTarget = el.dataset.target;
+      var shouldCheck = el.dataset.checked === 'true';
+      var akForm = document.getElementById('apiKeyForm');
+      if (akForm && scopeTarget) {
+        akForm.querySelectorAll('input[name="' + scopeTarget + '"]').forEach(function (chk) {
+          chk.checked = shouldCheck;
+        });
+      }
+      return;
+    }
+
+    if (action === 'toggle-api-key-enabled') {
+      var toggleKey = state.apiKeys.find(function (k) {
+        return k.id === el.dataset.keyId;
+      });
+      if (!toggleKey) return;
+      state.apiKeysBusy = true;
+      renderCurrentView();
+      try {
+        var updatedKey = await apiFetch('/auth/api/keys/' + encodeURIComponent(toggleKey.id), {
+          method: 'PATCH',
+          body: { enabled: !toggleKey.enabled },
+        });
+        var kIdx = state.apiKeys.findIndex(function (k) {
+          return k.id === updatedKey.id;
+        });
+        if (kIdx >= 0) state.apiKeys[kIdx] = updatedKey;
+        showToast(updatedKey.enabled ? 'API 密钥已启用' : 'API 密钥已停用', 'ok');
+      } catch (err) {
+        showToast('操作失败：' + err.message, 'err');
+      } finally {
+        state.apiKeysBusy = false;
+        renderCurrentView();
+      }
+      return;
+    }
+
+    if (action === 'rotate-api-key') {
+      var rotateKey = state.apiKeys.find(function (k) {
+        return k.id === el.dataset.keyId;
+      });
+      if (!rotateKey) return;
+      if (!window.confirm('重置后原密钥将立即失效，使用旧密钥的脚本需要更新。确定继续吗？')) return;
+      state.apiKeysBusy = true;
+      renderCurrentView();
+      try {
+        var rotatedRes = await apiFetch('/auth/api/keys/' + encodeURIComponent(rotateKey.id), {
+          method: 'PATCH',
+          body: { rotateKey: true },
+        });
+        var newSecret = rotatedRes && rotatedRes.secret;
+        var cleanRotated = Object.assign({}, rotatedRes);
+        delete cleanRotated.secret;
+        var rIdx = state.apiKeys.findIndex(function (k) {
+          return k.id === cleanRotated.id;
+        });
+        if (rIdx >= 0) state.apiKeys[rIdx] = cleanRotated;
+        if (newSecret) {
+          openApiKeySecretModal(cleanRotated, newSecret, true);
+        }
+        showToast('API 密钥已重置', 'ok');
+      } catch (err) {
+        showToast('重置失败：' + err.message, 'err');
+      } finally {
+        state.apiKeysBusy = false;
+        renderCurrentView();
+      }
+      return;
+    }
+
+    if (action === 'delete-api-key') {
+      var delKey = state.apiKeys.find(function (k) {
+        return k.id === el.dataset.keyId;
+      });
+      if (!delKey) return;
+      if (!window.confirm('确定删除 API 密钥「' + delKey.name + '」吗？删除后立即失效且不可恢复。')) return;
+      state.apiKeysBusy = true;
+      renderCurrentView();
+      try {
+        await apiFetch('/auth/api/keys/' + encodeURIComponent(delKey.id), { method: 'DELETE' });
+        state.apiKeys = state.apiKeys.filter(function (k) {
+          return k.id !== delKey.id;
+        });
+        showToast('API 密钥已删除', 'ok');
+      } catch (err) {
+        showToast('删除失败：' + err.message, 'err');
+      } finally {
+        state.apiKeysBusy = false;
+        renderCurrentView();
+      }
+      return;
+    }
+
     if (action === 'clear-tg-token') {
       if (!window.confirm('确定清除已保存的 Telegram Bot Token 吗？')) return;
       state.notifyBusy = true;
@@ -3016,6 +3911,16 @@
       state.picker.checkedFilter = target.value;
       renderCurrentView();
       return;
+    }
+    if (target.closest && target.closest('#apiKeyForm')) {
+      if (target.name === 'subsMode' || target.name === 'subsAction') {
+        syncApiKeyScopeSection('subs');
+        return;
+      }
+      if (target.name === 'linksMode') {
+        syncApiKeyScopeSection('links');
+        return;
+      }
     }
     if (target.dataset && target.dataset.action === 'toggle-sub-group') {
       var subName = target.dataset.subName;
@@ -3256,6 +4161,94 @@
         }
       } catch (err) {
         showToast('保存订阅失败：' + err.message, 'err');
+      }
+      return;
+    }
+
+    if (form.id === 'apiKeyForm') {
+      e.preventDefault();
+      var akfd = new FormData(form);
+      var keyId = String(akfd.get('keyId') || '').trim();
+      var keyName = String(akfd.get('name') || '').trim();
+      var keyExpRaw = String(akfd.get('expiresAt') || '').trim();
+      var keyExpiresAt = keyExpRaw ? new Date(keyExpRaw).getTime() : null;
+      if (keyExpRaw && !Number.isFinite(keyExpiresAt)) {
+        showToast('过期时间格式无效', 'err');
+        return;
+      }
+      var subsMode = String(akfd.get('subsMode') || 'none');
+      var linksMode = String(akfd.get('linksMode') || 'none');
+      var subsNames = subsMode === 'selected' ? akfd.getAll('subsNames').map(String) : [];
+      var linksIds = linksMode === 'selected' ? akfd.getAll('linksIds').map(String) : [];
+      var subsActions = subsMode === 'none' ? [] : akfd.getAll('subsAction').map(String);
+      var linksActions = linksMode === 'none' ? [] : akfd.getAll('linksAction').map(String);
+      var subsAllowedFields =
+        subsMode === 'selected' && subsActions.indexOf('write') !== -1
+          ? akfd.getAll('subsAllowedFields').map(String)
+          : [];
+      var writeRateRaw = String(akfd.get('writeRateLimitPerHour') || '').trim();
+      var readRateRaw = String(akfd.get('readRateLimitPerHour') || '').trim();
+      var writeRateLimitPerHour = writeRateRaw ? Number(writeRateRaw) : 60;
+      var readRateLimitPerHour = readRateRaw ? Number(readRateRaw) : 600;
+      var allowedIpsRaw = String(akfd.get('allowedIps') || '').trim();
+      var allowedIps = allowedIpsRaw
+        ? allowedIpsRaw.split(/[\r\n,;]+/).map(function (s) { return s.trim(); }).filter(Boolean)
+        : [];
+
+      var akPayload = {
+        name: keyName,
+        expiresAt: keyExpiresAt,
+        writeRateLimitPerHour: writeRateLimitPerHour,
+        readRateLimitPerHour: readRateLimitPerHour,
+        allowedIps: allowedIps,
+        permissions: {
+          subs: {
+            mode: subsMode,
+            names: subsNames,
+            actions: subsActions,
+            allowedFields: subsAllowedFields,
+          },
+          links: {
+            mode: linksMode,
+            ids: linksIds,
+            actions: linksActions,
+          },
+        },
+      };
+
+      state.apiKeysBusy = true;
+      try {
+        if (!keyId) {
+          var createdKey = await apiFetch('/auth/api/keys', {
+            method: 'POST',
+            body: akPayload,
+          });
+          var plainSecret = createdKey && createdKey.secret;
+          var cleanCreated = Object.assign({}, createdKey);
+          delete cleanCreated.secret;
+          state.apiKeys.unshift(cleanCreated);
+          closeModal();
+          if (plainSecret) {
+            openApiKeySecretModal(cleanCreated, plainSecret, false);
+          }
+          showToast('API 密钥已创建', 'ok');
+        } else {
+          var patchedKey = await apiFetch('/auth/api/keys/' + encodeURIComponent(keyId), {
+            method: 'PATCH',
+            body: akPayload,
+          });
+          var pIdx = state.apiKeys.findIndex(function (k) {
+            return k.id === patchedKey.id;
+          });
+          if (pIdx >= 0) state.apiKeys[pIdx] = patchedKey;
+          closeModal();
+          showToast('API 密钥权限已更新', 'ok');
+        }
+      } catch (err) {
+        showToast('保存失败：' + err.message, 'err');
+      } finally {
+        state.apiKeysBusy = false;
+        renderCurrentView();
       }
       return;
     }

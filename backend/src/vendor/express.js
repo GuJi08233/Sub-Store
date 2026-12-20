@@ -28,8 +28,14 @@ export default function express({ substore: $, port, host }) {
         'Content-Type': 'text/plain;charset=UTF-8',
         'Access-Control-Allow-Methods': 'POST,GET,OPTIONS,PATCH,PUT,DELETE',
         'Access-Control-Allow-Headers': authEnabled
-            ? 'Origin, X-Requested-With, Content-Type, Accept, Authorization'
+            ? 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-API-Key, If-Match'
             : 'Origin, X-Requested-With, Content-Type, Accept',
+        ...(authEnabled
+            ? {
+                  'Access-Control-Expose-Headers':
+                      'ETag, X-RateLimit-Scope, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After',
+              }
+            : {}),
         'X-Powered-By': isNode
             ? eval('process.env.SUB_STORE_X_POWERED_BY') || 'Sub-Store'
             : 'Sub-Store',
@@ -47,7 +53,7 @@ export default function express({ substore: $, port, host }) {
         const express_ = eval(`require("express")`);
         const bodyParser = eval(`require("body-parser")`);
         const app = express_();
-        const limit = eval('process.env.SUB_STORE_BODY_JSON_LIMIT') || '1mb';
+        const limit = eval('process.env.SUB_STORE_BODY_JSON_LIMIT') || '8mb';
         $.info(`[BACKEND] body JSON limit: ${limit}`);
         app.use((req, res, next) => {
             const originalSetHeader = res.setHeader.bind(res);
@@ -171,14 +177,47 @@ export default function express({ substore: $, port, host }) {
             }),
         );
         app.use(
-            bodyParser.urlencoded({ verify: rawBodySaver, extended: true }),
+            bodyParser.urlencoded({
+                verify: rawBodySaver,
+                extended: true,
+                limit,
+            }),
         );
-        app.use(bodyParser.raw({ verify: rawBodySaver, type: '*/*' }));
+        app.use(
+            bodyParser.raw({ verify: rawBodySaver, type: '*/*', limit }),
+        );
 
         // adapter
         app.start = () => {
             app.get('*', function (req, res) {
                 res.status(404).end();
+            });
+            // eslint-disable-next-line no-unused-vars -- Express detects error middleware by arity.
+            app.use((err, req, res, next) => {
+                if (
+                    err &&
+                    (err.type === 'entity.too.large' || err.status === 413)
+                ) {
+                    res.status(413).json({
+                        status: 'failed',
+                        error: {
+                            code: 'PAYLOAD_TOO_LARGE',
+                            message: `请求体超出大小上限（${limit}）`,
+                        },
+                    });
+                    return;
+                }
+                if (err && err.type === 'entity.parse.failed') {
+                    res.status(400).json({
+                        status: 'failed',
+                        error: {
+                            code: 'INVALID_JSON',
+                            message: '请求体 JSON 格式无效',
+                        },
+                    });
+                    return;
+                }
+                next(err);
             });
             const listener = app.listen(port, host, () => {
                 const { address, port } = listener.address();

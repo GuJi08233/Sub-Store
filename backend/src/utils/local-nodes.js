@@ -50,7 +50,8 @@ export function formatParsedNodeItem(rawLine, proxy) {
     };
 }
 
-export function parseLocalNodeEntries(rawContent) {
+export function parseLocalNodeEntries(rawContent, options = {}) {
+    const { includeProxy = false } = options || {};
     const input = String(rawContent ?? '');
     if (!input.trim()) {
         return {
@@ -77,10 +78,14 @@ export function parseLocalNodeEntries(rawContent) {
         }
 
         if (Array.isArray(parsed) && parsed.length === 1) {
-            items.push(formatParsedNodeItem(line, parsed[0]));
+            const item = formatParsedNodeItem(line, parsed[0]);
+            if (includeProxy) item.proxy = parsed[0];
+            items.push(item);
         } else if (Array.isArray(parsed) && parsed.length > 1) {
             for (const proxy of parsed) {
-                items.push(formatParsedNodeItem(JSON.stringify(proxy), proxy));
+                const item = formatParsedNodeItem(JSON.stringify(proxy), proxy);
+                if (includeProxy) item.proxy = proxy;
+                items.push(item);
             }
         } else {
             invalidLines.push({
