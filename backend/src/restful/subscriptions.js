@@ -61,7 +61,7 @@ if (!$.read(SUBS_KEY)) $.write({}, SUBS_KEY);
 export default function register($app) {
     $app.get('/api/sub/flow/:name', getFlowInfo);
 
-    $app.post('/api/sub/:name/nodes/delete', deleteSubscriptionNodes);
+    $app.route('/api/sub/:name/nodes/delete').post(deleteSubscriptionNodes);
     $app.route('/api/sub/:name/nodes')
         .post(upsertSubscriptionNodes)
         .delete(deleteSubscriptionNodes);
