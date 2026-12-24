@@ -250,16 +250,23 @@ function isTruthyFlag(val) {
 }
 
 function assignNodeKeys(subName, proxies) {
+    const list = Array.isArray(proxies) ? proxies : [];
+    // 保留原始名称，避免第二个 HK 与原名 HK#2 的节点共用勾选键。
+    const reserved = new Set(
+        list.map((p) => `${subName}::${String(p?.name ?? '')}`),
+    );
     const counts = new Map();
     const result = [];
-    for (const proxy of Array.isArray(proxies) ? proxies : []) {
+    for (const proxy of list) {
         const baseName = String(proxy?.name ?? '');
         const count = (counts.get(baseName) || 0) + 1;
         counts.set(baseName, count);
-        const key =
+        let key =
             count === 1
                 ? `${subName}::${baseName}`
                 : `${subName}::${baseName}#${count}`;
+        // 只调整有冲突的键，保持其余节点（包括第三个 HK）的旧键不变。
+        while (count > 1 && reserved.has(key)) key += '~';
         result.push({ key, proxy });
     }
     return result;

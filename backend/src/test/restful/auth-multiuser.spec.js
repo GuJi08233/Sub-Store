@@ -538,6 +538,9 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
                     'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@a1.example.com:8388#HK-Original-01',
                     'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@a2.example.com:8388#HK-Original-01',
                     'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@a3.example.com:8388#JP-Tokyo',
+                    'trojan://demo@a4.example.com:443#HK-Original-01%232',
+                    'trojan://demo@a5.example.com:443#HK-Original-01%232~',
+                    'trojan://demo@a6.example.com:443#HK-Original-01',
                 ].join('\n'),
             },
         });
@@ -580,13 +583,19 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
         expect(poolAGroup.status).to.equal('ok');
         expect(poolAGroup.nodes.map((n) => n.key)).to.deep.equal([
             'pool-a::HK-Original-01',
-            'pool-a::HK-Original-01#2',
+            'pool-a::HK-Original-01#2~~',
             'pool-a::JP-Tokyo',
+            'pool-a::HK-Original-01#2',
+            'pool-a::HK-Original-01#2~',
+            'pool-a::HK-Original-01#3',
         ]);
         expect(poolAGroup.nodes.map((n) => n.name)).to.deep.equal([
             'HK-Original-01',
             'HK-Original-01',
             'JP-Tokyo',
+            'HK-Original-01#2',
+            'HK-Original-01#2~',
+            'HK-Original-01',
         ]);
 
         expect(poolBGroup.status).to.equal('ok');
@@ -623,7 +632,7 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
         );
         expect(emptyClash.status).to.equal(200);
 
-        // Select two specific nodes across pool-a and pool-b (including duplicate #2)
+        // 只选第二个同名节点，不能连带选中原名带 #2 或 #2~ 的节点。
         const patchRes = await httpRequest(
             baseUrl,
             `/auth/api/links/${link.id}`,
@@ -633,7 +642,7 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
                 body: {
                     selectionMode: 'selected',
                     selectedNodes: [
-                        'pool-a::HK-Original-01#2',
+                        'pool-a::HK-Original-01#2~~',
                         'pool-b::SG-Node',
                     ],
                 },
@@ -677,7 +686,10 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
                 excludedNodes: [
                     'admin-sub::AdminNode',
                     'pool-a::HK-Original-01',
+                    'pool-a::HK-Original-01#2~~',
                     'pool-a::HK-Original-01#2',
+                    'pool-a::HK-Original-01#2~',
+                    'pool-a::HK-Original-01#3',
                 ],
             },
         });
