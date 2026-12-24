@@ -11,6 +11,7 @@ import { ProxyUtils } from '@/core/proxy-utils';
 import { getPlatformFromHeaders } from '@/utils/user-agent';
 import { formatDateTime } from '@/utils';
 import { runWithUserContext } from '@/utils/user-store';
+import { assignNodeKeys, nodeKeySubName } from '@/utils/node-keys';
 import {
     authenticateUserAsync,
     buildClearSessionCookieHeader,
@@ -38,6 +39,7 @@ import {
     listApiKeys,
     listCustomLinks,
     listUsers,
+    migrateNodeSelections,
     recordLoginFailure,
     resolveCustomLinkByToken,
     rotateOwnSubKey,
@@ -249,22 +251,6 @@ function isTruthyFlag(val) {
     );
 }
 
-function assignNodeKeys(subName, proxies) {
-    const counts = new Map();
-    const result = [];
-    for (const proxy of Array.isArray(proxies) ? proxies : []) {
-        const baseName = String(proxy?.name ?? '');
-        const count = (counts.get(baseName) || 0) + 1;
-        counts.set(baseName, count);
-        const key =
-            count === 1
-                ? `${subName}::${baseName}`
-                : `${subName}::${baseName}#${count}`;
-        result.push({ key, proxy });
-    }
-    return result;
-}
-
 function getSubNodePrefix(sub) {
     return typeof sub?.nodePrefix === 'string' ? sub.nodePrefix : '';
 }
@@ -277,10 +263,8 @@ function extractSubNamesFromNodeKeys(keys) {
     const names = new Set();
     for (const key of keys) {
         if (typeof key !== 'string') continue;
-        const idx = key.indexOf('::');
-        if (idx > 0) {
-            names.add(key.slice(0, idx));
-        }
+        const name = nodeKeySubName(key);
+        if (name) names.add(name);
     }
     return names;
 }
@@ -471,6 +455,20 @@ async function handleUnifiedSubscription(req, res, next) {
                             }
                         }),
                     );
+
+                    const migrations = migrateNodeSelections(
+                        owner.id,
+                        perSubResults.map((s) => s.items),
+                        link,
+                    );
+                    for (const field of Object.keys(migrations)) {
+                        const set =
+                            field === 'selectedNodes' ? selectedSet : excludedSet;
+                        for (const [oldKey, keys] of migrations[field]) {
+                            set.delete(oldKey);
+                            for (const key of keys) set.add(key);
+                        }
+                    }
 
                     for (const { subName, prefix, items } of perSubResults) {
                         const isFollowedSub = selectedSubsSet.has(subName);
@@ -985,10 +983,20 @@ export default function registerAuthRoutes($app) {
                     (sum, item) => sum + item.nodeCount,
                     0,
                 );
+                // 限定范围的 API 密钥不得迁移或读取其他出口的勾选。
+                const nodeKeyMigrations = apiKey
+                    ? {}
+                    : migrateNodeSelections(
+                          user.id,
+                          subscriptions.map((s) => s.nodes),
+                      );
                 success(res, {
                     fetchedAt: Date.now(),
                     totalNodes,
                     subscriptions,
+                    ...(Object.keys(nodeKeyMigrations).length && {
+                        nodeKeyMigrations,
+                    }),
                 });
             } catch (err) {
                 sendAuthError(res, err);
