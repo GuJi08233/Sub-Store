@@ -86,6 +86,9 @@ async function openConsole({
         get editor() {
             return element('localNodeEditorRoot').innerHTML;
         },
+        get main() {
+            return element('mainContent').innerHTML;
+        },
         get firstNode() {
             return this.editor.match(/data-node-id="([^"]+)"/)[1];
         },
@@ -294,4 +297,99 @@ describe('subscription console', function () {
         await ui.click('set-selection-mode', { mode: 'subs' });
         expect(ui.dirty).to.equal(false);
     });
+
+    it('splits old keys in the saved link and draft, and clears both overrides on follow changes', async function () {
+        const old = 'pool::HK#2';
+        const duplicate = '::2::pool::"HK"';
+        const literal = '::1::pool::"HK#2"';
+        const ui = await openConsole({
+            link: {
+                selectionMode: 'subs',
+                selectedSubs: ['pool'],
+                excludedNodes: [old],
+            },
+            loadNodes: () => ({
+                subscriptions: [
+                    {
+                        name: 'pool',
+                        status: 'ok',
+                        nodes: [
+                            { key: duplicate, name: 'HK' },
+                            { key: literal, name: 'HK#2' },
+                        ],
+                    },
+                ],
+                nodeKeyMigrations: {
+                    excludedNodes: [[old, [duplicate, literal]]],
+                },
+            }),
+        });
+        expect(ui.dirty).to.equal(false);
+        await ui.click('toggle-node', { nodeKey: duplicate });
+        await ui.click('save-export-draft');
+        expect(ui.writes[0].patch.excludedNodes).to.deep.equal([literal]);
+        await ui.click('toggle-sub-follow', { subName: 'pool' });
+        await ui.click('toggle-node', { nodeKey: literal });
+        await ui.click('save-export-draft');
+        expect(ui.writes[1].patch.excludedNodes).to.deep.equal([]);
+        expect(ui.writes[1].patch.selectedNodes).to.deep.equal([literal]);
+        await ui.click('toggle-sub-follow', { subName: 'pool' });
+        await ui.click('save-export-draft');
+        expect(ui.writes[2].patch.selectedNodes).to.deep.equal([]);
+    });
+
+    it('keeps ambiguous keys for review until the user confirms the new selection', async function () {
+        const ui = await openConsole({
+            link: { selectedNodes: ['::0::pool::"HK#2~"'] },
+        });
+        expect(ui.main).to.include('HK#2~');
+        expect(ui.dirty).to.equal(false);
+        await ui.click('toggle-node', { nodeKey: 'pool::B' });
+        await ui.click('review-node-selections');
+        expect(ui.main).not.to.include('HK#2~');
+        await ui.click('save-export-draft');
+        expect(ui.writes[0].patch.selectedNodes).to.deep.equal(['pool::B']);
+    });
+
+    for (const action of ['refresh-all-nodes', 'refresh-single-sub']) {
+        it(
+            'blocks stale mode conversion after ' +
+                action +
+                ' fails until a successful retry',
+            async function () {
+                let name = 'A';
+                const ui = await openConsole({
+                    link: { selectionMode: 'all' },
+                    loadNodes() {
+                        if (!name) throw new Error('offline');
+                        return {
+                            subscriptions: [
+                                {
+                                    name: 'pool',
+                                    status: 'ok',
+                                    nodes: [{ key: 'pool::' + name, name }],
+                                },
+                            ],
+                        };
+                    },
+                });
+                name = null;
+                await ui.click(action, { subName: 'pool' });
+                await ui.click('set-selection-mode', { mode: 'selected' });
+                expect(ui.dirty).to.equal(false);
+                name = 'B';
+                if (action === 'refresh-all-nodes') {
+                    await ui.click('refresh-single-sub', { subName: 'pool' });
+                    await ui.click('set-selection-mode', { mode: 'selected' });
+                    expect(ui.dirty).to.equal(false);
+                }
+                await ui.click(action, { subName: 'pool' });
+                await ui.click('set-selection-mode', { mode: 'selected' });
+                await ui.click('save-export-draft');
+                expect(ui.writes[0].patch.selectedNodes).to.deep.equal([
+                    'pool::B',
+                ]);
+            },
+        );
+    }
 });

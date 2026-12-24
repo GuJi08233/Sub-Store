@@ -40,6 +40,7 @@
       totalNodes: 0,
       subscriptions: [],
       error: null,
+      failedSubs: new Set(),
     },
 
     picker: {
@@ -233,9 +234,16 @@
   }
 
   function getSubNameFromNodeKey(nodeKey) {
-    var str = String(nodeKey || '');
+    var str = String(nodeKey || '').replace(/^::\d+::/, '');
     var idx = str.indexOf('::');
     return idx > 0 ? str.slice(0, idx) : '';
+  }
+
+  function pendingNodeSelections() {
+    if (!state.draft) return [];
+    return Array.from(state.draft.selectedNodes).filter(function (key) {
+      return key.indexOf('::0::') === 0;
+    });
   }
 
   function initDraftForLink(link) {
@@ -313,12 +321,11 @@
 
   function clearSubNodeOverrides(subName) {
     if (!state.draft || !subName) return;
-    var prefix = subName + '::';
     Array.from(state.draft.selectedNodes).forEach(function (k) {
-      if (k.indexOf(prefix) === 0) state.draft.selectedNodes.delete(k);
+      if (getSubNameFromNodeKey(k) === subName) state.draft.selectedNodes.delete(k);
     });
     Array.from(state.draft.excludedNodes).forEach(function (k) {
-      if (k.indexOf(prefix) === 0) state.draft.excludedNodes.delete(k);
+      if (getSubNameFromNodeKey(k) === subName) state.draft.excludedNodes.delete(k);
     });
   }
 
@@ -427,6 +434,28 @@
     updateShellChrome();
   }
 
+  // 首次加载节点时服务端可能拆分了旧勾选键。同步基准和草稿，保留未保存的编辑。
+  function applyNodeKeyMigrations(migrations) {
+    if (!migrations) return;
+    ['selectedNodes', 'excludedNodes'].forEach(function (field) {
+      if (!migrations[field]) return;
+      var replacements = new Map(migrations[field]);
+      function migrate(keys) {
+        var result = new Set();
+        keys.forEach(function (key) {
+          var next = replacements.get(key);
+          if (next) next.forEach(function (k) { result.add(k); });
+          else result.add(key);
+        });
+        return result;
+      }
+      state.links.forEach(function (link) {
+        link[field] = Array.from(migrate(link[field] || []));
+      });
+      if (state.draft) state.draft[field] = migrate(state.draft[field]);
+    });
+  }
+
   async function loadNodePool(opts) {
     var refresh = Boolean(opts && opts.refresh);
     var subName = opts && opts.subName ? String(opts.subName) : '';
@@ -435,7 +464,6 @@
       state.picker.refreshingSubs[subName] = true;
     } else {
       state.nodePool.loading = true;
-      state.nodePool.error = null;
     }
     renderCurrentView();
 
@@ -445,30 +473,35 @@
       if (subName) qs.push('sub=' + encodeURIComponent(subName));
       var url = '/auth/api/nodes' + (qs.length ? '?' + qs.join('&') : '');
       var data = await apiFetch(url);
+      if (!data || !Array.isArray(data.subscriptions)) throw new Error('节点池响应无效');
 
       if (subName) {
-        var incoming = (data.subscriptions && data.subscriptions[0]) || null;
-        if (incoming) {
-          var existingList = state.nodePool.subscriptions.slice();
-          var idx = existingList.findIndex(function (s) {
-            return s.name === subName;
-          });
-          if (idx >= 0) existingList[idx] = incoming;
-          else existingList.push(incoming);
-          state.nodePool.subscriptions = existingList;
-          state.nodePool.totalNodes = existingList.reduce(function (sum, s) {
-            return sum + (s.nodeCount || 0);
-          }, 0);
-          state.nodePool.fetchedAt = data.fetchedAt || Date.now();
-        }
+        var incoming = data.subscriptions[0];
+        if (!incoming || incoming.name !== subName) throw new Error('未返回该订阅的节点');
+        var existingList = state.nodePool.subscriptions.slice();
+        var idx = existingList.findIndex(function (s) {
+          return s.name === subName;
+        });
+        if (idx >= 0) existingList[idx] = incoming;
+        else existingList.push(incoming);
+        state.nodePool.subscriptions = existingList;
+        state.nodePool.totalNodes = existingList.reduce(function (sum, s) {
+          return sum + (s.nodeCount || 0);
+        }, 0);
+        state.nodePool.failedSubs.delete(subName);
       } else {
-        state.nodePool.subscriptions = Array.isArray(data.subscriptions) ? data.subscriptions : [];
+        state.nodePool.subscriptions = data.subscriptions;
         state.nodePool.totalNodes = Number(data.totalNodes || 0);
-        state.nodePool.fetchedAt = data.fetchedAt || Date.now();
+        state.nodePool.error = null;
+        state.nodePool.failedSubs.clear();
       }
+      applyNodeKeyMigrations(data.nodeKeyMigrations);
+      state.nodePool.fetchedAt = data.fetchedAt || Date.now();
       return data;
     } catch (err) {
-      if (!subName) {
+      if (subName) {
+        state.nodePool.failedSubs.add(subName);
+      } else {
         state.nodePool.error = err.message || '加载节点失败';
       }
       showToast('拉取节点失败：' + (err.message || err), 'err');
@@ -809,6 +842,16 @@
             '</div>' +
           '</div>' +
         '</section>';
+
+      var pending = pendingNodeSelections();
+      if (pending.length && selectionMode !== 'all') {
+        html += '<section class="card" style="background:var(--warn-soft);overflow-wrap:anywhere;">' +
+          '<strong>有旧勾选需要复核</strong>' +
+          '<p>以下旧标识可能指向多个节点，已暂停按这些标识导出。请按服务器地址重新勾选，复核后保存。</p>' +
+          '<p class="mono">' + pending.map(function (key) { return escapeHtml(key.slice(5)); }).join('、') + '</p>' +
+          '<button class="btn btn-sm" type="button" data-action="review-node-selections">已复核，移除这些旧标识</button>' +
+          '</section>';
+      }
     }
 
     // Node Picker Section
@@ -3123,6 +3166,10 @@
       showToast('节点池正在加载，请稍后再切换筛选模式', 'info');
       return;
     }
+    if (state.nodePool.error || state.subs.some(function (s) { return state.nodePool.failedSubs.has(s.name); })) {
+      showToast('节点刷新失败，当前列表可能已过期。请刷新节点池后再切换筛选模式', 'err');
+      return;
+    }
     if (state.subs.length && !subs.length) {
       showToast('尚未加载节点，请刷新节点池后再切换筛选模式', 'err');
       return;
@@ -3297,6 +3344,12 @@
 
     if (action === 'set-selection-mode') {
       convertSelectionMode(el.dataset.mode);
+      return;
+    }
+
+    if (action === 'review-node-selections') {
+      pendingNodeSelections().forEach(function (key) { state.draft.selectedNodes.delete(key); });
+      renderCurrentView();
       return;
     }
 

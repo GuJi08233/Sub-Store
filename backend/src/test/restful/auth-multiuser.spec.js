@@ -81,6 +81,7 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
     let unifiedAllLinkId;
     let unifiedSubToken;
     let aliceShareToken;
+    let poolAKeys;
 
     before(async function () {
         if (!fs.existsSync(bundlePath)) {
@@ -113,7 +114,10 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
 
         port = await getFreePort();
         baseUrl = `http://127.0.0.1:${port}`;
+        await startServer();
+    });
 
+    async function startServer() {
         child = spawn(process.execPath, [bundlePath], {
             cwd: backendPath,
             env: {
@@ -144,13 +148,17 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
             await new Promise((r) => setTimeout(r, 150));
         }
         expect(ready, 'server failed to start in time').to.equal(true);
-    });
+    }
 
-    after(async function () {
+    async function stopServer() {
         if (child && child.exitCode === null) {
             child.kill();
             await new Promise((resolve) => child.once('exit', resolve));
         }
+    }
+
+    after(async function () {
+        await stopServer();
         if (tempRoot && fs.existsSync(tempRoot)) {
             fs.rmSync(tempRoot, { recursive: true, force: true });
         }
@@ -581,14 +589,10 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
         const brokenGroup = subs.find((s) => s.name === 'pool-broken');
 
         expect(poolAGroup.status).to.equal('ok');
-        expect(poolAGroup.nodes.map((n) => n.key)).to.deep.equal([
-            'pool-a::HK-Original-01',
-            'pool-a::HK-Original-01#2~~',
-            'pool-a::JP-Tokyo',
-            'pool-a::HK-Original-01#2',
-            'pool-a::HK-Original-01#2~',
-            'pool-a::HK-Original-01#3',
-        ]);
+        poolAKeys = poolAGroup.nodes.map((n) => n.key);
+        expect(new Set(poolAKeys).size).to.equal(6);
+        expect(poolAKeys[0]).to.equal('pool-a::HK-Original-01');
+        expect(poolAKeys[2]).to.equal('pool-a::JP-Tokyo');
         expect(poolAGroup.nodes.map((n) => n.name)).to.deep.equal([
             'HK-Original-01',
             'HK-Original-01',
@@ -641,10 +645,7 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
                 cookie: adminCookie,
                 body: {
                     selectionMode: 'selected',
-                    selectedNodes: [
-                        'pool-a::HK-Original-01#2~~',
-                        'pool-b::SG-Node',
-                    ],
+                    selectedNodes: [poolAKeys[1], 'pool-b::SG-Node'],
                 },
             },
         );
@@ -685,11 +686,7 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
                 selectionMode: 'all',
                 excludedNodes: [
                     'admin-sub::AdminNode',
-                    'pool-a::HK-Original-01',
-                    'pool-a::HK-Original-01#2~~',
-                    'pool-a::HK-Original-01#2',
-                    'pool-a::HK-Original-01#2~',
-                    'pool-a::HK-Original-01#3',
+                    ...poolAKeys.filter((key) => key !== 'pool-a::JP-Tokyo'),
                 ],
             },
         });
@@ -1791,5 +1788,170 @@ describe('multi-user auth, isolation, unified links & merged frontend e2e', func
             },
         );
         expect(badRenameRes.status).to.equal(400);
+    });
+
+    function collisionContent(names) {
+        return names
+            .map(
+                (name, i) =>
+                    `trojan://demo@n${
+                        i + 1
+                    }.collision.example:443#${encodeURIComponent(name)}`,
+            )
+            .join('\n');
+    }
+
+    let poolCookie;
+
+    async function poolRequest(url, method, body) {
+        const res = await httpRequest(baseUrl, url, {
+            method,
+            body,
+            cookie: poolCookie,
+        });
+        expect(res.status, url).to.equal(method === 'POST' ? 201 : 200);
+        return res.json.data;
+    }
+
+    async function createPool(name, names) {
+        // 每个用例独立启动，隔离其他测试的远程订阅和登录限流状态。
+        await stopServer();
+        dataDir = fs.mkdtempSync(path.join(tempRoot, 'pool-'));
+        await startServer();
+        const setup = await httpRequest(baseUrl, '/auth/api/setup', {
+            method: 'POST',
+            body: { username: name, password: 'Local-demo-only-393' },
+        });
+        expect(setup.status).to.equal(201);
+        poolCookie = setup.cookie;
+        await poolRequest('/api/subs', 'POST', {
+            name,
+            source: 'local',
+            content: collisionContent(names),
+        });
+    }
+
+    async function collisionLinks(sub, key) {
+        const links = {};
+        for (const mode of ['selected', 'all', 'subs']) {
+            links[mode] = await poolRequest('/auth/api/links', 'POST', {
+                name: sub + '-' + mode,
+                selectionMode: mode,
+                selectedSubs: mode === 'subs' ? [sub] : [],
+                [mode === 'selected' ? 'selectedNodes' : 'excludedNodes']: [
+                    key,
+                ],
+            });
+        }
+        return links;
+    }
+
+    async function checkCollisionExports(links, selected, remaining) {
+        for (const [mode, link] of Object.entries(links)) {
+            const res = await httpRequest(baseUrl, `/s/${link.token}/JSON`);
+            expect(res.status).to.equal(200);
+            const servers = res.json.map((n) => n.server);
+            const expected = mode === 'selected' ? selected : remaining;
+            expect(servers, mode).to.deep.equal(
+                expected.map((i) => `n${i}.collision.example`),
+            );
+        }
+    }
+
+    it('27. preserves legacy selections and exclusions on disk before the first console visit', async function () {
+        await createPool('legacy', ['HK', 'HK', 'HK#2']);
+        const links = await collisionLinks('legacy', 'legacy::HK#2');
+
+        // 直接装入旧版持久化格式，重启后先访问公开链接。
+        await stopServer();
+        const file = path.join(dataDir, 'auth.json');
+        const auth = JSON.parse(fs.readFileSync(file, 'utf8'));
+        for (const [mode, { id }] of Object.entries(links)) {
+            const stored = auth.customLinks.find((link) => link.id === id);
+            stored[mode === 'selected' ? 'selectedNodes' : 'excludedNodes'] = [
+                'legacy::HK#2',
+            ];
+        }
+        fs.writeFileSync(file, JSON.stringify(auth));
+        await startServer();
+        await checkCollisionExports(links, [2, 3], [1]);
+
+        const { subscriptions } = await poolRequest(
+            '/auth/api/nodes?sub=legacy',
+        );
+        const keys = subscriptions[0].nodes.slice(1).map((node) => node.key);
+        for (const [mode, { id }] of Object.entries(links)) {
+            const link = await poolRequest('/auth/api/links/' + id);
+            expect(
+                mode === 'selected' ? link.selectedNodes : link.excludedNodes,
+            ).to.have.members(keys);
+        }
+    });
+
+    it('28. keeps saved node identities across literal name additions, removals and subscription rename', async function () {
+        const names = ['HK', 'HK', 'HK#2'];
+        await createPool('stable', names);
+        async function getKeys() {
+            const pool = await poolRequest('/auth/api/nodes?sub=stable');
+            return pool.subscriptions[0].nodes.map((n) => n.key);
+        }
+        const keys = await getKeys();
+        const links = await collisionLinks('stable', keys[1]);
+        await checkCollisionExports(links, [2], [1, 3]);
+        const literal = await poolRequest('/auth/api/links', 'POST', {
+            selectionMode: 'selected',
+            selectedNodes: [keys[2]],
+        });
+        for (const next of [
+            [...names, 'HK#2~', 'HK#2~~', keys[1]],
+            ['HK', 'HK'],
+            names,
+        ]) {
+            await poolRequest('/api/sub/stable', 'PATCH', {
+                content: collisionContent(next),
+            });
+            const updated = await getKeys();
+            expect(updated[1]).to.equal(keys[1]);
+            expect(new Set(updated).size).to.equal(next.length);
+            await checkCollisionExports(
+                links,
+                [2],
+                next.map((_, i) => i + 1).filter((i) => i !== 2),
+            );
+            await checkCollisionExports(
+                { selected: literal },
+                next.length > 2 ? [3] : [],
+            );
+        }
+        await poolRequest('/api/sub/stable', 'PATCH', { name: 'renamed' });
+        await checkCollisionExports(links, [2], [1, 3]);
+    });
+
+    it('29. resolves the transitional tilde key once before a real matching name appears', async function () {
+        await createPool('tilde', ['HK', 'HK', 'HK#2']);
+        const key = 'tilde::HK#2~';
+        const links = await collisionLinks('tilde', key);
+        const pool = await poolRequest('/auth/api/nodes');
+        const duplicate = pool.subscriptions[0].nodes[1].key;
+        expect(pool.nodeKeyMigrations).to.deep.equal({
+            selectedNodes: [[key, [duplicate]]],
+            excludedNodes: [[key, [duplicate]]],
+        });
+        await poolRequest('/api/sub/tilde', 'PATCH', {
+            content: collisionContent(['HK', 'HK', 'HK#2', 'HK#2~']),
+        });
+        await checkCollisionExports(links, [2], [1, 3, 4]);
+    });
+
+    it('30. withholds ambiguous tilde selections if the literal arrived before migration', async function () {
+        await createPool('ambiguous', ['HK', 'HK', 'HK#2', 'HK#2~']);
+        const links = await collisionLinks('ambiguous', 'ambiguous::HK#2~');
+        await checkCollisionExports(links, [], [1, 3]);
+        const saved = await poolRequest('/auth/api/links/' + links.selected.id);
+        expect(saved.selectedNodes).to.deep.equal(['::0::ambiguous::"HK#2~"']);
+        await poolRequest('/api/sub/ambiguous', 'PATCH', {
+            content: collisionContent(['HK', 'HK', 'HK#2']),
+        });
+        await checkCollisionExports(links, [], [1, 3]);
     });
 });

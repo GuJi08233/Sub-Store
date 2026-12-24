@@ -13,6 +13,11 @@ import {
 import { stopUserArtifactCronJobs } from '@/utils/artifact-cron';
 import { findShareToken } from '@/restful/token';
 import { validateSafeRegexPattern } from '@/utils/safe-regex';
+import {
+    isLegacyNodeKey,
+    renameNodeKey,
+    resolveLegacyNodeKey,
+} from '@/utils/node-keys';
 
 export const SESSION_COOKIE_NAME = 'sub_store_session';
 export const API_KEY_PREFIX = 'ssak_';
@@ -923,6 +928,46 @@ function normalizeNodeKeyList(list) {
     return result;
 }
 
+export function migrateNodeSelections(userId, groups, currentLink) {
+    const auth = loadAuthData();
+    const migrations = {};
+    let available;
+    let changed = false;
+    for (const link of auth.customLinks) {
+        if (link.userId !== userId) continue;
+        if (currentLink && link.id !== currentLink.id) continue;
+        for (const field of ['selectedNodes', 'excludedNodes']) {
+            const keys = (currentLink || link)[field];
+            if (!keys.some(isLegacyNodeKey)) continue;
+            available ??= new Set(
+                groups.flatMap((nodes) => nodes.map((n) => n.key)),
+            );
+            let migrated = false;
+            const next = keys.flatMap((key) => {
+                const matches = resolveLegacyNodeKey(
+                    key,
+                    available,
+                    field === 'excludedNodes',
+                );
+                if (!matches) return [key];
+                (migrations[field] ??= new Map()).set(key, matches);
+                migrated = true;
+                return matches;
+            });
+            // 公开导出等待订阅期间，用户可能已保存了新的选择。
+            if (migrated && link[field] === keys) {
+                link[field] = normalizeNodeKeyList(next);
+                changed = true;
+            }
+        }
+    }
+    if (changed) persistAuthData(auth);
+    for (const field of Object.keys(migrations)) {
+        migrations[field] = Array.from(migrations[field]);
+    }
+    return migrations;
+}
+
 function normalizeExcludeFilter(raw, { strict = false } = {}) {
     const check = validateSafeRegexPattern(raw);
     if (!check.valid) {
@@ -1099,39 +1144,18 @@ export function renameSubInCustomLinks(userId, oldSubName, newSubName) {
         return;
     }
     const auth = loadAuthData();
-    const oldPrefix = `${oldSubName}::`;
-    const newPrefix = `${newSubName}::`;
     let changed = false;
 
     for (const link of auth.customLinks) {
         if (link.userId !== userId) continue;
 
-        if (Array.isArray(link.selectedNodes)) {
-            let listChanged = false;
-            const nextSelected = link.selectedNodes.map((key) => {
-                if (typeof key === 'string' && key.startsWith(oldPrefix)) {
-                    listChanged = true;
-                    return `${newPrefix}${key.slice(oldPrefix.length)}`;
-                }
-                return key;
-            });
-            if (listChanged) {
-                link.selectedNodes = normalizeNodeKeyList(nextSelected);
-                changed = true;
-            }
-        }
-
-        if (Array.isArray(link.excludedNodes)) {
-            let listChanged = false;
-            const nextExcluded = link.excludedNodes.map((key) => {
-                if (typeof key === 'string' && key.startsWith(oldPrefix)) {
-                    listChanged = true;
-                    return `${newPrefix}${key.slice(oldPrefix.length)}`;
-                }
-                return key;
-            });
-            if (listChanged) {
-                link.excludedNodes = normalizeNodeKeyList(nextExcluded);
+        for (const field of ['selectedNodes', 'excludedNodes']) {
+            const keys = link[field];
+            const next = keys.map((key) =>
+                renameNodeKey(key, oldSubName, newSubName),
+            );
+            if (next.some((key, i) => key !== keys[i])) {
+                link[field] = normalizeNodeKeyList(next);
                 changed = true;
             }
         }
